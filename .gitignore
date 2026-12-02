@@ -1,0 +1,12 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+*.log
+.env
+.env.*
+!.env.example
+service-account*.json
+credentials*.json
