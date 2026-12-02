@@ -6,16 +6,21 @@ import os
 import re
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Literal
 
 import firebase_admin
+import httpx
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from firebase_admin import auth, firestore
 from google.cloud import firestore as cloud_firestore, storage
+from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 from .progress import advance_progress
+
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 
 def db():
@@ -70,11 +75,11 @@ def readable_groups(user):
 def can_read_group(user, group_id):
     allowed = readable_groups(user)
     if allowed is not None and group_id not in allowed:
-        raise HTTPException(403, "이 GROUP을 볼 권한이 없습니다.")
+        raise HTTPException(403, "이 그룹을 볼 권한이 없습니다.")
 
 
 app = FastAPI(title="Experiments API")
-origins = [x.strip() for x in os.getenv("FRONTEND_ORIGINS", "http://localhost:5173").split(",") if x.strip()]
+origins = [x.strip() for x in os.getenv("FRONTEND_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if x.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["*"], allow_headers=["*"])
 
 
@@ -97,9 +102,14 @@ class PhaseIn(BaseModel):
     image_url: str = ""
 
 
-class SetIn(BaseModel):
+class ModelingProblemIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    phases: list[PhaseIn] = Field(min_length=20, max_length=20)
+    phases: list[PhaseIn] = Field(min_length=5, max_length=5)
+
+
+class ModelingSetIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    problem_ids: list[str] = Field(min_length=4, max_length=4)
 
 
 class SubgroupIn(BaseModel):
@@ -118,9 +128,91 @@ class ReadyIn(BaseModel):
     stage: int = Field(ge=0, le=19)
 
 
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+class RefreshIn(BaseModel):
+    refresh_token: str
+
+
 @app.get("/health")
 def health():
     return {"ok": True}
+
+
+def firebase_api_key():
+    key = os.getenv("FIREBASE_WEB_API_KEY")
+    if not key:
+        raise HTTPException(503, "백엔드 Firebase 인증 설정이 필요합니다.")
+    return key
+
+
+def auth_profile(uid: str):
+    snap = db().collection("users").document(uid).get()
+    if not snap.exists:
+        raise HTTPException(403, "등록되지 않은 계정입니다.")
+    return record(snap)
+
+
+@app.post("/auth/login")
+def login(body: LoginIn):
+    key = firebase_api_key()
+    email = username_email(body.username)
+    try:
+        response = httpx.post(
+            "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword",
+            params={"key": key},
+            json={"email": email, "password": body.password, "returnSecureToken": True},
+            timeout=10.0,
+        )
+    except httpx.RequestError:
+        raise HTTPException(503, "인증 서버에 연결할 수 없습니다.") from None
+    if response.status_code == 400:
+        raise HTTPException(401, "아이디 또는 비밀번호를 확인하세요.")
+    if response.status_code != 200:
+        raise HTTPException(502, "인증 서버 오류가 발생했습니다.")
+    tokens = response.json()
+    db()
+    try:
+        decoded = auth.verify_id_token(tokens["idToken"])
+    except Exception:
+        raise HTTPException(502, "인증 결과를 확인할 수 없습니다.") from None
+    if decoded["uid"] != tokens["localId"]:
+        raise HTTPException(502, "인증 결과가 일치하지 않습니다.")
+    auth_profile(decoded["uid"])
+    return {"id_token": tokens["idToken"], "refresh_token": tokens["refreshToken"],
+            "expires_in": int(tokens["expiresIn"])}
+
+
+@app.post("/auth/refresh")
+def refresh_session(body: RefreshIn):
+    key = firebase_api_key()
+    try:
+        response = httpx.post(
+            "https://securetoken.googleapis.com/v1/token",
+            params={"key": key},
+            data={"grant_type": "refresh_token", "refresh_token": body.refresh_token},
+            timeout=10.0,
+        )
+    except httpx.RequestError:
+        raise HTTPException(503, "인증 서버에 연결할 수 없습니다.") from None
+    if response.status_code == 400:
+        raise HTTPException(401, "로그인이 만료되었습니다. 다시 로그인하세요.")
+    if response.status_code != 200:
+        raise HTTPException(502, "인증 서버 오류가 발생했습니다.")
+    tokens = response.json()
+    db()
+    try:
+        decoded = auth.verify_id_token(tokens["id_token"])
+    except Exception:
+        raise HTTPException(502, "인증 결과를 확인할 수 없습니다.") from None
+    if decoded["uid"] != tokens["user_id"]:
+        raise HTTPException(502, "인증 결과가 일치하지 않습니다.")
+    auth_profile(decoded["uid"])
+    return {"id_token": tokens["id_token"], "refresh_token": tokens["refresh_token"],
+            "expires_in": int(tokens["expires_in"])}
 
 
 @app.get("/me")
@@ -154,9 +246,9 @@ def group_results(group_id: str, user=Depends(principal)):
     can_read_group(user, group_id)
     group = db().collection("groups").document(group_id).get()
     if not group.exists:
-        raise HTTPException(404, "GROUP이 없습니다.")
+        raise HTTPException(404, "그룹이 없습니다.")
     students = [record(s) for s in db().collection("users").where("group_id", "==", group_id).stream()]
-    subgroups = [record(s) for s in db().collection("subgroups").where("group_id", "==", group_id).stream()]
+    subgroups = [record(s) for s in db().collection("modeling_subgroups").where("group_id", "==", group_id).stream()]
     return {"group": record(group), "students": students, "subgroups": subgroups}
 
 
@@ -166,8 +258,9 @@ def roster(_user=Depends(require_admin)):
     return {
         "groups": [record(s) for s in store.collection("groups").stream()],
         "users": [record(s) for s in store.collection("users").stream()],
-        "sets": [record(s) for s in store.collection("modeling_sets").stream()],
-        "subgroups": [record(s) for s in store.collection("subgroups").stream()],
+        "modeling_problems": [record(s) for s in store.collection("modeling_problems").stream()],
+        "modeling_sets": [record(s) for s in store.collection("modeling_sets").stream()],
+        "subgroups": [record(s) for s in store.collection("modeling_subgroups").stream()],
     }
 
 
@@ -184,12 +277,12 @@ def create_user(body: UserIn, _user=Depends(require_admin)):
     store = db()
     group_ids = [body.group_id] if body.role == "student" else body.group_ids
     if body.role == "student" and not body.group_id:
-        raise HTTPException(400, "학생의 GROUP을 선택하세요.")
+        raise HTTPException(400, "학생의 그룹을 선택하세요.")
     if body.role == "teacher" and not group_ids:
-        raise HTTPException(400, "교사에게 연결할 GROUP을 선택하세요.")
+        raise HTTPException(400, "교사에게 연결할 그룹을 선택하세요.")
     for group_id in group_ids:
         if not store.collection("groups").document(group_id).get().exists:
-            raise HTTPException(400, "선택한 GROUP이 없습니다.")
+            raise HTTPException(400, "선택한 그룹이 없습니다.")
     email = username_email(body.username)
     try:
         firebase_user = auth.create_user(email=email, password=body.password, display_name=body.display_name.strip())
@@ -206,12 +299,50 @@ def create_user(body: UserIn, _user=Depends(require_admin)):
     return {"id": firebase_user.uid, **item}
 
 
-@app.post("/admin/sets")
-def create_set(body: SetIn, _user=Depends(require_admin)):
-    ref = db().collection("modeling_sets").document()
+@app.post("/admin/modeling/problems")
+def create_modeling_problem(body: ModelingProblemIn, _user=Depends(require_admin)):
+    ref = db().collection("modeling_problems").document()
     item = {"name": body.name.strip(), "phases": [p.model_dump() for p in body.phases], "created_at": now()}
     ref.set(item)
     return {"id": ref.id, **item}
+
+
+@app.put("/admin/modeling/problems/{problem_id}")
+def update_modeling_problem(problem_id: str, body: ModelingProblemIn, _user=Depends(require_admin)):
+    ref = db().collection("modeling_problems").document(problem_id)
+    if not ref.get().exists:
+        raise HTTPException(404, "모델링 문제가 없습니다.")
+    ref.update({"name": body.name.strip(), "phases": [p.model_dump() for p in body.phases], "updated_at": now()})
+    return record(ref.get())
+
+
+def validate_modeling_problem_ids(store, problem_ids: list[str]):
+    if len(set(problem_ids)) != 4:
+        raise HTTPException(400, "서로 다른 모델링 문제 4개를 선택하세요.")
+    for problem_id in problem_ids:
+        if not store.collection("modeling_problems").document(problem_id).get().exists:
+            raise HTTPException(400, "선택한 모델링 문제가 없습니다.")
+
+
+@app.post("/admin/modeling/sets")
+def create_modeling_set(body: ModelingSetIn, _user=Depends(require_admin)):
+    store = db()
+    validate_modeling_problem_ids(store, body.problem_ids)
+    ref = store.collection("modeling_sets").document()
+    item = {"name": body.name.strip(), "problem_ids": body.problem_ids, "created_at": now()}
+    ref.set(item)
+    return {"id": ref.id, **item}
+
+
+@app.put("/admin/modeling/sets/{set_id}")
+def update_modeling_set(set_id: str, body: ModelingSetIn, _user=Depends(require_admin)):
+    store = db()
+    ref = store.collection("modeling_sets").document(set_id)
+    if not ref.get().exists:
+        raise HTTPException(404, "실험 세트가 없습니다.")
+    validate_modeling_problem_ids(store, body.problem_ids)
+    ref.update({"name": body.name.strip(), "problem_ids": body.problem_ids, "updated_at": now()})
+    return record(ref.get())
 
 
 @app.post("/admin/uploads")
@@ -253,16 +384,16 @@ def create_subgroup(body: SubgroupIn, _user=Depends(require_admin)):
         raise HTTPException(400, "서로 다른 학생 3명을 선택하세요.")
     group = store.collection("groups").document(body.group_id).get()
     study_set = store.collection("modeling_sets").document(body.set_id).get()
-    if not group.exists or not study_set.exists:
-        raise HTTPException(400, "GROUP 또는 실험 세트가 없습니다.")
+    if not group.exists or not study_set.exists or len(study_set.get("problem_ids") or []) != 4:
+        raise HTTPException(400, "그룹 또는 실험 세트가 없습니다.")
     for uid in body.student_ids:
         snap = store.collection("users").document(uid).get()
         if not snap.exists or snap.get("role") != "student" or snap.get("group_id") != body.group_id:
-            raise HTTPException(400, "같은 GROUP의 학생 3명을 선택하세요.")
-        existing = store.collection("subgroups").where("student_ids", "array_contains", uid).limit(1).stream()
+            raise HTTPException(400, "같은 그룹의 학생 3명을 선택하세요.")
+        existing = store.collection("modeling_subgroups").where("student_ids", "array_contains", uid).limit(1).stream()
         if any(existing):
             raise HTTPException(400, "이미 소그룹에 배정된 학생이 있습니다.")
-    ref = store.collection("subgroups").document()
+    ref = store.collection("modeling_subgroups").document()
     item = {"name": body.name.strip(), "group_id": body.group_id, "set_id": body.set_id,
             "student_ids": body.student_ids, "positions": {uid: 0 for uid in body.student_ids},
             "ready": {uid: False for uid in body.student_ids}, "created_at": now()}
@@ -271,7 +402,7 @@ def create_subgroup(body: SubgroupIn, _user=Depends(require_admin)):
 
 
 def get_subgroup(subgroup_id: str, user):
-    snap = db().collection("subgroups").document(subgroup_id).get()
+    snap = db().collection("modeling_subgroups").document(subgroup_id).get()
     if not snap.exists:
         raise HTTPException(404, "소그룹이 없습니다.")
     item = record(snap)
@@ -287,7 +418,7 @@ def get_subgroup(subgroup_id: str, user):
 def my_modeling(user=Depends(principal)):
     if user["role"] != "student":
         raise HTTPException(403, "학생만 참여할 수 있습니다.")
-    matches = [record(s) for s in db().collection("subgroups").where("student_ids", "array_contains", user["id"]).stream()]
+    matches = [record(s) for s in db().collection("modeling_subgroups").where("student_ids", "array_contains", user["id"]).stream()]
     return matches[0] if matches else None
 
 
@@ -298,15 +429,26 @@ def chat_id(stage: int, user_id: str):
 @app.get("/modeling/{subgroup_id}/state")
 def modeling_state(subgroup_id: str, user=Depends(principal)):
     subgroup = get_subgroup(subgroup_id, user)
-    study_set = db().collection("modeling_sets").document(subgroup["set_id"]).get()
-    if not study_set.exists:
+    store = db()
+    study_set_snap = store.collection("modeling_sets").document(subgroup["set_id"]).get()
+    if not study_set_snap.exists:
         raise HTTPException(404, "실험 세트가 없습니다.")
+    study_set = record(study_set_snap)
+    if len(study_set.get("problem_ids", [])) != 4:
+        raise HTTPException(409, "실험 세트의 모델링 문제를 확인하세요.")
+    phases = []
+    for problem_id in study_set["problem_ids"]:
+        problem = store.collection("modeling_problems").document(problem_id).get()
+        if not problem.exists or len(problem.get("phases") or []) != 5:
+            raise HTTPException(409, "실험 세트의 모델링 문제를 확인하세요.")
+        phases.extend(problem.get("phases"))
+    study_set["phases"] = phases
     stage = subgroup["positions"].get(user["id"]) if user["role"] == "student" else None
     messages = []
     if stage is not None and stage < 20:
-        ref = db().collection("subgroups").document(subgroup_id).collection("chats").document(chat_id(stage, user["id"]))
+        ref = store.collection("modeling_subgroups").document(subgroup_id).collection("chats").document(chat_id(stage, user["id"]))
         messages = sorted([record(s) for s in ref.collection("messages").stream()], key=lambda m: m["created_at"])
-    return {"subgroup": subgroup, "study_set": record(study_set), "stage": stage,
+    return {"subgroup": subgroup, "study_set": study_set, "stage": stage,
             "ready": subgroup["ready"].get(user["id"], False) if stage is not None else False,
             "messages": messages}
 
@@ -317,7 +459,7 @@ def modeling_logs(subgroup_id: str, user=Depends(principal)):
         raise HTTPException(403, "교사와 관리자만 대화 로그를 볼 수 있습니다.")
     subgroup = get_subgroup(subgroup_id, user)
     logs = []
-    for chat in db().collection("subgroups").document(subgroup_id).collection("chats").stream():
+    for chat in db().collection("modeling_subgroups").document(subgroup_id).collection("chats").stream():
         messages = sorted([record(s) for s in chat.reference.collection("messages").stream()], key=lambda m: m["created_at"])
         if messages:
             logs.append({"chat_id": chat.id, "messages": messages})
@@ -343,7 +485,7 @@ def send_message(subgroup_id: str, body: MessageIn, user=Depends(principal)):
     if not text:
         raise HTTPException(400, "대화 내용을 입력하세요.")
     store = db()
-    subgroup_ref = store.collection("subgroups").document(subgroup_id)
+    subgroup_ref = store.collection("modeling_subgroups").document(subgroup_id)
     chat_ref = subgroup_ref.collection("chats").document(chat_id(body.stage, uid))
 
     @cloud_firestore.transactional
@@ -369,7 +511,7 @@ def ready(subgroup_id: str, body: ReadyIn, user=Depends(principal)):
         raise HTTPException(403, "학생만 단계를 넘길 수 있습니다.")
     subgroup = get_subgroup(subgroup_id, user)
     uid = user["id"]
-    ref = db().collection("subgroups").document(subgroup_id)
+    ref = db().collection("modeling_subgroups").document(subgroup_id)
     transaction = db().transaction()
 
     @cloud_firestore.transactional
