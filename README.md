@@ -28,6 +28,15 @@ python -m uvicorn app.main:app --reload --port 8000
 
 프런트엔드는 Firebase에 직접 연결하지 않습니다. `POST /auth/login`에서 백엔드가 Firebase Authentication에 아이디·비밀번호를 확인하고, `POST /auth/refresh`에서 로그인 토큰을 갱신합니다. 나머지 API는 Firebase 토큰과 Firestore 사용자 프로필을 백엔드에서 검증합니다.
 
+## 수학적 모델링 AI 동료
+
+연구 자료의 LangGraph 흐름을 2·3번 문제의 개인 대화에 적용합니다. 학생이 메시지를 보내면 최근 발화에 맞춰 현실 관점 동료나 수학 관점 동료 한 명을 선택하고, 해당 동료가 한 번 답합니다. 1·4번 문제는 학생 세 명의 공동 대화입니다.
+
+- 관리자 화면의 **수학적 모델링 관리 → 문제 → 연결할 연구 과제**에서 8개 연구 과제를 선택할 수 있습니다. 새 문제는 **과제 이름과 문제 글 불러오기**로 5단계 공개 지문을 채운 뒤 저장합니다. 기존 문제에 과제를 연결할 때는 글과 사진을 그대로 편집할 수 있습니다. 저장한 문제 네 개로 세트를 만들고 학생들을 소그룹에 배정하면 개인 대화를 사용할 수 있습니다.
+- 백엔드 `.env`에 `OPENAI_API_KEY`를 설정하고 서버를 재시작하세요. 기본 모델은 `gpt-5.4-mini`이며 `AI_PEER_MODEL`로 변경할 수 있습니다. 키를 설정하기 전에는 개인 대화가 설정 대기 오류를 표시합니다.
+- OpenAI 요청에는 같은 학생이 동일 문제에서 지금까지 나눈 개인 대화 일부, 현재까지 공개된 문제 글, 선택된 동료의 관련 참고자료가 들어갑니다. 계정 식별자, 표시 이름, 문제 사진은 요청에서 제외합니다. 모의 학생의 유형이나 발화는 실제 학생 대화에 추가하지 않습니다.
+- AI 응답을 받은 뒤 학생 메시지와 동료 응답을 함께 저장합니다. 생성에 실패하면 학생 화면에 작성한 글을 남겨 다시 보낼 수 있습니다.
+
 ## 확인
 
 `python -m unittest discover -s tests -v`
@@ -40,7 +49,7 @@ python -m uvicorn app.main:app --reload --port 8000
 
 ## Google Cloud 배포
 
-저장소 루트의 `Dockerfile`로 Cloud Run에 배포합니다. `FIREBASE_WEB_API_KEY`, `FRONTEND_ORIGINS`(Netlify 사이트 주소), `IMAGE_BUCKET`을 설정합니다. Cloud Run 실행 계정에 Firestore와 Storage 접근 권한을 부여합니다.
+저장소 루트의 `Dockerfile`로 Cloud Run에 배포합니다. `FIREBASE_WEB_API_KEY`, `FRONTEND_ORIGINS`(Netlify 사이트 주소), `IMAGE_BUCKET`을 설정합니다. Cloud Run 실행 계정에 Firestore와 Storage 접근 권한을 부여합니다. 개인 대화에는 `OPENAI_API_KEY`를 Cloud Run 비밀 환경 변수로 설정합니다.
 
 Firestore 규칙은 Firebase 콘솔의 **Firestore Database → Rules**에서 직접 설정합니다. 이 프로젝트는 Firestore를 브라우저에서 직접 읽지 않고 FastAPI를 통해서만 접근하므로, 클라이언트 접근 차단 규칙을 적용할 수 있습니다:
 
@@ -56,5 +65,3 @@ service cloud.firestore {
 ```
 
 백엔드의 Admin SDK는 이 규칙과 별도로 Google Cloud 서비스 계정 권한으로 Firestore에 접근합니다.
-
-현재 AI 참여자 답변은 간단한 규칙 기반입니다. 실제 LangChain/LangGraph 동작은 이후 실험 규칙에 맞춰 구현합니다.

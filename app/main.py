@@ -18,6 +18,8 @@ from google.cloud import firestore as cloud_firestore, storage
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
+from .modeling_peer import PEER_NAMES, PeerGenerationError, PeerUnavailable, generate_peer_reply
+from .peer_catalog import public_catalog, valid_catalog_id
 from .progress import advance_progress
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
@@ -105,6 +107,7 @@ class PhaseIn(BaseModel):
 class ModelingProblemIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     phases: list[PhaseIn] = Field(min_length=5, max_length=5)
+    catalog_task_id: str | None = Field(default=None, min_length=1, max_length=10)
 
 
 class ModelingSetIn(BaseModel):
@@ -299,10 +302,25 @@ def create_user(body: UserIn, _user=Depends(require_admin)):
     return {"id": firebase_user.uid, **item}
 
 
+@app.get("/admin/modeling/catalog")
+def modeling_catalog(_user=Depends(require_admin)):
+    return public_catalog()
+
+
+def modeling_problem_fields(body: ModelingProblemIn):
+    fields = {"name": body.name.strip(), "phases": [phase.model_dump() for phase in body.phases]}
+    if "catalog_task_id" in body.model_fields_set:
+        task_id = body.catalog_task_id.strip().upper() if body.catalog_task_id is not None else None
+        if task_id is not None and not valid_catalog_id(task_id):
+            raise HTTPException(400, "연구 과제 목록에 없는 과제입니다.")
+        fields["catalog_task_id"] = task_id
+    return fields
+
+
 @app.post("/admin/modeling/problems")
 def create_modeling_problem(body: ModelingProblemIn, _user=Depends(require_admin)):
     ref = db().collection("modeling_problems").document()
-    item = {"name": body.name.strip(), "phases": [p.model_dump() for p in body.phases], "created_at": now()}
+    item = {**modeling_problem_fields(body), "created_at": now()}
     ref.set(item)
     return {"id": ref.id, **item}
 
@@ -312,9 +330,8 @@ def update_modeling_problem(problem_id: str, body: ModelingProblemIn, _user=Depe
     ref = db().collection("modeling_problems").document(problem_id)
     if not ref.get().exists:
         raise HTTPException(404, "모델링 문제가 없습니다.")
-    ref.update({"name": body.name.strip(), "phases": [p.model_dump() for p in body.phases], "updated_at": now()})
+    ref.update({**modeling_problem_fields(body), "updated_at": now()})
     return record(ref.get())
-
 
 def validate_modeling_problem_ids(store, problem_ids: list[str]):
     if len(set(problem_ids)) != 4:
@@ -466,44 +483,102 @@ def modeling_logs(subgroup_id: str, user=Depends(principal)):
     return {"subgroup": subgroup, "logs": sorted(logs, key=lambda log: (int(log["chat_id"].split("_")[0]), log["chat_id"]))}
 
 
-def rule_replies(text: str):
-    """Temporary deterministic participants; replace with the LangChain/LangGraph flow later."""
-    if "왜" in text or "이유" in text:
-        return ["그 이유를 수식이나 그림으로 설명해 볼 수 있을까?", "조건을 다시 읽고 근거를 함께 찾아보자."]
-    if any(word in text for word in ("식", "계산", "변수")):
-        return ["그 식에서 각 값이 무엇을 뜻하는지 정리해 보자.", "다른 경우에도 같은 식이 성립할까?"]
-    return ["문제에서 먼저 확인할 정보가 무엇인지 이야기해 보자.", "좋아. 그 생각을 구체적인 예로 시험해 보면 어떨까?"]
+PEER_HISTORY_LIMIT = 12
+
+
+def check_chat_stage(subgroup: dict | None, uid: str, stage: int):
+    if not subgroup or uid not in subgroup["student_ids"]:
+        raise HTTPException(403, "이 소그룹에 참여할 수 없습니다.")
+    if subgroup["positions"].get(uid) != stage or subgroup["ready"].get(uid):
+        raise HTTPException(409, "현재 단계에서 채팅할 수 없습니다.")
+
+
+def selected_modeling_problem(store, set_id: str, stage: int):
+    study_set = store.collection("modeling_sets").document(set_id).get().to_dict() or {}
+    problem_ids = study_set.get("problem_ids") or []
+    if len(problem_ids) != 4:
+        raise HTTPException(409, "실험 세트의 모델링 문제를 확인하세요.")
+    problem = store.collection("modeling_problems").document(problem_ids[stage // 5]).get().to_dict() or {}
+    if len(problem.get("phases") or []) != 5:
+        raise HTTPException(409, "실험 세트의 모델링 문제를 확인하세요.")
+    return problem
+
+
+def peer_history(subgroup_ref, stage: int, uid: str):
+    """Read a bounded tail from this student's private chats for this problem."""
+    first_stage = stage - stage % 5
+    recent = []
+    for prior_stage in range(stage, first_stage - 1, -1):
+        messages = subgroup_ref.collection("chats").document(chat_id(prior_stage, uid)).collection("messages")
+        query = messages.order_by("created_at", direction=cloud_firestore.Query.DESCENDING)
+        for snapshot in query.limit(PEER_HISTORY_LIMIT - len(recent)).stream():
+            message = snapshot.to_dict()
+            if message.get("sender_id") == uid and message.get("kind") == "student":
+                speaker = "student"
+            elif message.get("kind") == "participant":
+                role = message.get("peer_role")
+                speaker = role if role in PEER_NAMES else "previous_peer"
+            else:
+                continue
+            recent.append({"phase": prior_stage - first_stage, "speaker": speaker, "text": message["text"][:1000]})
+        if len(recent) >= PEER_HISTORY_LIMIT:
+            break
+    return recent[::-1]
 
 
 @app.post("/modeling/{subgroup_id}/messages")
 def send_message(subgroup_id: str, body: MessageIn, user=Depends(principal)):
     if user["role"] != "student":
         raise HTTPException(403, "학생만 채팅할 수 있습니다.")
-    get_subgroup(subgroup_id, user)
+    subgroup = get_subgroup(subgroup_id, user)
     uid = user["id"]
     text = body.text.strip()
     if not text:
         raise HTTPException(400, "대화 내용을 입력하세요.")
+    check_chat_stage(subgroup, uid, body.stage)
+
     store = db()
     subgroup_ref = store.collection("modeling_subgroups").document(subgroup_id)
     chat_ref = subgroup_ref.collection("chats").document(chat_id(body.stage, uid))
+    private = 5 <= body.stage < 15
+    student_ref = chat_ref.collection("messages").document()
+    last_turn_id = None
+    reply = None
+
+    if private:
+        last_turn_id = (chat_ref.get().to_dict() or {}).get("last_turn_id")
+        phase_index = body.stage % 5
+        problem = selected_modeling_problem(store, subgroup["set_id"], body.stage)
+        conversation = peer_history(subgroup_ref, body.stage, uid)
+        conversation.append({"phase": phase_index, "speaker": "student", "text": text})
+        try:
+            reply = generate_peer_reply(problem=problem, phase_index=phase_index, conversation=conversation)
+        except PeerUnavailable:
+            raise HTTPException(503, "AI 동료가 아직 설정되지 않았습니다. 관리자에게 문의하세요.") from None
+        except PeerGenerationError:
+            raise HTTPException(502, "AI 동료의 응답을 받지 못했습니다. 잠시 후 다시 보내 주세요.") from None
 
     @cloud_firestore.transactional
     def write_message(tx):
-        subgroup = subgroup_ref.get(transaction=tx).to_dict()
-        if subgroup["positions"].get(uid) != body.stage or subgroup["ready"].get(uid):
-            raise HTTPException(409, "현재 단계에서 채팅할 수 없습니다.")
-        tx.set(chat_ref, {"stage": body.stage, "audience": "group" if body.stage < 5 or body.stage >= 15 else uid}, merge=True)
-        tx.set(chat_ref.collection("messages").document(), {"sender_id": uid, "sender_name": user["display_name"],
-            "text": text, "created_at": now(), "kind": "student"})
-        if 5 <= body.stage < 15:
-            for index, reply in enumerate(rule_replies(text), start=1):
-                tx.set(chat_ref.collection("messages").document(), {"sender_id": f"participant_{index}",
-                    "sender_name": f"참여자 {index}", "text": reply, "created_at": now(), "kind": "participant"})
+        current = subgroup_ref.get(transaction=tx).to_dict()
+        check_chat_stage(current, uid, body.stage)
+        chat = {"stage": body.stage, "audience": uid if private else "group"}
+        if reply is not None:
+            previous = (chat_ref.get(transaction=tx).to_dict() or {}).get("last_turn_id")
+            if previous != last_turn_id:
+                raise HTTPException(409, "대화가 갱신되었습니다. 내용을 확인한 뒤 다시 보내 주세요.")
+            chat["last_turn_id"] = student_ref.id
+
+        tx.set(chat_ref, chat, merge=True)
+        tx.set(student_ref, {"sender_id": uid, "sender_name": user["display_name"],
+                            "text": text, "created_at": now(), "kind": "student"})
+        if reply is not None:
+            tx.set(chat_ref.collection("messages").document(), {"sender_id": f"peer_{reply.role}",
+                "sender_name": PEER_NAMES[reply.role], "text": reply.text, "created_at": now(),
+                "kind": "participant", "peer_role": reply.role})
 
     write_message(store.transaction())
     return {"ok": True}
-
 
 @app.post("/modeling/{subgroup_id}/ready")
 def ready(subgroup_id: str, body: ReadyIn, user=Depends(principal)):
