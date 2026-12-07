@@ -149,7 +149,7 @@ def generate_peer_reply(*, problem: dict, phase_index: int, conversation: list[d
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     if not api_key:
         raise PeerUnavailable
-    model_name = os.getenv("AI_PEER_MODEL", "").strip() or "gpt-5.4-mini"
+    model_name = os.getenv("AI_PEER_MODEL", "").strip() or "gpt-6-luna"
     released = problem["phases"][:phase_index + 1]
     public_context = {
         "title": problem["name"][:100],
