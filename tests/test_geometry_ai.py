@@ -20,6 +20,9 @@ class GeometryAITests(unittest.TestCase):
                   stroke("c", .82, .82, 7, 8), stroke("d", .2, .2, 12, 13)]
         chunks = geometry_ai.chunk_strokes(events)
         self.assertEqual([chunk["stroke_ids"] for chunk in chunks], [["a", "b", "c"], ["d"]])
+        self.assertIsNone(chunks[0]["gap_ms"])
+        self.assertEqual(chunks[1]["gap_ms"], 4000)
+        self.assertGreater(chunks[1]["box_distance"], geometry_ai.BOX_GAP)
         events.append({"id": "erase", "type": "erase", "stroke_id": "b"})
         self.assertEqual([chunk["stroke_ids"] for chunk in geometry_ai.chunk_strokes(events)], [["a"], ["c"], ["d"]])
 

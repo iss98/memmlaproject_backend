@@ -62,6 +62,8 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(result["message"], "높이를 찾아보세요.")
         detail = geometry.attempt_detail("group-a", "s1_student-a_p1", self.teacher)
         self.assertEqual([event["type"] for event in detail["events"]], ["stroke", "erase"])
+        self.assertEqual(detail["chunks"], [])
+        self.assertEqual(detail["chunk_rules"], {"idle_ms": 2500, "box_gap": .08})
         self.assertEqual(len(detail["helps"]), 1)
         self.assertEqual(detail["problem"]["stem"], "삼각형의 넓이를 구하라")
 
@@ -78,6 +80,7 @@ class GeometryTests(unittest.TestCase):
         detail = geometry.attempt_detail("group-a", "s1_student-a_p1", self.teacher)
         self.assertEqual(detail["events"][1]["color"], "#ffcc00")
         self.assertEqual(detail["events"][1]["stroke_width"], 22)
+        self.assertEqual(len(detail["chunks"]), 1)
         self.assertEqual([chunk["id"] for chunk in chunk_strokes(detail["events"])], [pen.id])
         with self.assertRaises(ValidationError):
             geometry.EventIn(id=pen.id, type="stroke", points=[point], color="red",
@@ -169,7 +172,8 @@ class GeometryTests(unittest.TestCase):
                                                       problem_ids=[f"p{n}" for n in range(1, 9)],
                                                       group_ids=["group-a"]), self.teacher)
         self.assertEqual(set(study_set["scaffold_rotation_by_student"].values()), {0, 1, 2, 3})
-        for position, student_id in enumerate(sorted(study_set["scaffold_rotation_by_student"])):
+        ordered_student_ids = [student["id"] for student in geometry.group_results("group-a", self.teacher)["students"]]
+        for position, student_id in enumerate(ordered_student_ids):
             self.assertEqual(
                 [geometry.scaffold_kind(study_set, problem_id, student_id) for problem_id in study_set["problem_ids"][:4]],
                 [geometry.SCAFFOLD_KINDS[(index + position) % 4] for index in range(4)])
@@ -310,6 +314,23 @@ class GeometryTests(unittest.TestCase):
                          original.problem_ids)
         with self.assertRaises(HTTPException):
             geometry.student_set(created["id"], self.student)
+
+    def test_students_are_ordered_naturally_for_dashboard_and_scaffold_rotation(self):
+        names = {"geo10": "학생 2", "geo02": "학생 10", "geo01": "학생 1"}
+        self.store.documents[("users", "student-a")]["display_name"] = "학생 3"
+        for student_id, name in names.items():
+            self.store.documents[("users", student_id)] = {
+                "role": "student", "group_id": "group-a", "display_name": name}
+        for number in range(2, 5):
+            self.store.documents[("geometry_problems", f"p{number}")] = {
+                "stem": f"문제 {number}", "solution": "풀이", "answer": "1", "scaffolding": "도움"}
+        study_set = geometry.create_set(geometry.SetIn(name="평가", kind="formative",
+                                                       problem_ids=["p1", "p2", "p3", "p4"],
+                                                       group_ids=["group-a"]), self.teacher)
+        self.assertEqual([item["id"] for item in geometry.group_results("group-a", self.teacher)["students"]],
+                         ["geo01", "geo10", "student-a", "geo02"])
+        self.assertEqual([study_set["scaffold_rotation_by_student"][student_id]
+                          for student_id in ("geo01", "geo10", "student-a", "geo02")], [0, 1, 2, 3])
 
 
 if __name__ == "__main__":

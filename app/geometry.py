@@ -15,7 +15,7 @@ from openpyxl import load_workbook
 from pydantic import BaseModel, Field
 from google.cloud import storage
 
-from .geometry_ai import ChunkTranscript, assess_chunks, chunk_strokes, feedback_message, public_chunk, transcribe_chunks
+from .geometry_ai import BOX_GAP, IDLE_MS, ChunkTranscript, assess_chunks, chunk_strokes, feedback_message, public_chunk, transcribe_chunks
 
 router = APIRouter(prefix="/geometry", tags=["geometry"])
 logger = logging.getLogger(__name__)
@@ -101,6 +101,11 @@ class HelpfulnessIn(BaseModel):
 
 
 SCAFFOLD_KINDS = ("fixed", "hint", "box", "error")
+
+
+def student_order_key(name: str):
+    return tuple((0, int(part)) if part.isdigit() else (1, part.casefold())
+                 for part in re.split(r"(\d+)", name))
 
 
 def scaffold_kind(study_set, problem_id, student_id):
@@ -326,9 +331,10 @@ def set_fields(body: SetIn, user, store):
             raise HTTPException(400, "형성평가의 모든 문제에 고정 스캐폴딩 문구를 입력하세요.")
     rotations = {}
     for group_id in body.group_ids:
-        students = sorted(s.id for s in store.collection("users").where("group_id", "==", group_id).stream()
-                          if (s.to_dict() or {}).get("role") == "student")
-        rotations.update({student_id: index % 4 for index, student_id in enumerate(students)})
+        students = sorted((record(s) for s in store.collection("users").where("group_id", "==", group_id).stream()
+                           if (s.to_dict() or {}).get("role") == "student"),
+                          key=lambda item: (student_order_key(item.get("display_name") or item["id"]), item["id"]))
+        rotations.update({student["id"]: index % 4 for index, student in enumerate(students)})
     return {**body.model_dump(), "name": body.name.strip(), "scaffold_scheme_version": 1,
             "scaffold_rotation_by_student": rotations}
 
@@ -642,7 +648,9 @@ def group_results(group_id: str, user=Depends(require_editor)):
     store = db()
     if not store.collection("groups").document(group_id).get().exists:
         raise HTTPException(404, "그룹이 없습니다.")
-    students = [record(s) for s in store.collection("users").where("group_id", "==", group_id).stream()]
+    students = sorted((record(s) for s in store.collection("users").where("group_id", "==", group_id).stream()
+                       if (s.to_dict() or {}).get("role") == "student"),
+                      key=lambda item: (student_order_key(item.get("display_name") or item["id"]), item["id"]))
     sets = [record(s) for s in store.collection("geometry_sets").stream()
             if group_id in s.to_dict().get("group_ids", [])]
     attempts = []
@@ -679,10 +687,13 @@ def attempt_detail(group_id: str, attempt_id: str, user=Depends(require_editor))
         (db().collection("geometry_problems").document(snap.get("problem_id")).get().to_dict() or {})
     attempt = record(snap)
     attempt.pop("problem_snapshot", None)
+    events = sorted([record(s) for s in snap.reference.collection("events").stream()],
+                    key=lambda item: (item.get("received_at", ""), item["id"]))
     return {"attempt": attempt,
             "problem": {key: value for key, value in original.items()
                         if key in {"stem", "image_url"}},
-            "events": sorted([record(s) for s in snap.reference.collection("events").stream()],
-                             key=lambda item: (item.get("received_at", ""), item["id"])),
+            "events": events,
+            "chunks": [public_chunk(chunk) for chunk in chunk_strokes(events)],
+            "chunk_rules": {"idle_ms": IDLE_MS, "box_gap": BOX_GAP},
             "helps": sorted([record(s) for s in snap.reference.collection("helps").stream()],
                             key=lambda item: item.get("provided_at", ""))}

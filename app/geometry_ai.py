@@ -72,7 +72,8 @@ def chunk_strokes(events, idle_ms=IDLE_MS, box_gap=BOX_GAP):
         box = _bbox(stroke["points"])
         previous = chunks[-1] if chunks else None
         gap = _millis(stroke.get("started_at")) - _millis(previous["ended_at"]) if previous else 0
-        if previous and (gap < idle_ms or _distance(box, previous["last_bbox"]) <= box_gap):
+        distance = _distance(box, previous["last_bbox"]) if previous else 0
+        if previous and (gap < idle_ms or distance <= box_gap):
             previous["stroke_ids"].append(stroke["id"])
             previous["strokes"].append(stroke)
             previous["bbox"] = _union(previous["bbox"], box)
@@ -80,12 +81,13 @@ def chunk_strokes(events, idle_ms=IDLE_MS, box_gap=BOX_GAP):
             previous["ended_at"] = stroke["ended_at"]
         else:
             chunks.append({"id": stroke["id"], "stroke_ids": [stroke["id"]], "strokes": [stroke],
+                           "gap_ms": gap if previous else None, "box_distance": distance if previous else None,
                            "bbox": box, "last_bbox": box, "started_at": stroke["started_at"], "ended_at": stroke["ended_at"]})
     return chunks
 
 
 def public_chunk(chunk):
-    return {key: chunk[key] for key in ("id", "stroke_ids", "bbox", "started_at", "ended_at")}
+    return {key: chunk[key] for key in ("id", "stroke_ids", "bbox", "started_at", "ended_at", "gap_ms", "box_distance")}
 
 
 def _png(width, height, pixels):
