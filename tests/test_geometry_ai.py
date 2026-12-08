@@ -60,7 +60,7 @@ class GeometryAITests(unittest.TestCase):
 
     def test_help_box_uses_server_chunk_coordinates(self):
         store = MemoryFirestore({
-            ("geometry_sets", "set"): {"kind": "formative", "problem_ids": ["problem"], "group_ids": ["group"]},
+            ("geometry_sets", "set"): {"kind": "formative", "problem_ids": ["problem"], "group_ids": ["group"], "scaffold_scheme_version": 1, "scaffold_rotation_by_student": {"student": 2}},
             ("geometry_problems", "problem"): {"stem": "문제", "solution": "풀이", "answer": "1", "image_url": ""},
         })
         user = {"id": "student", "role": "student", "group_id": "group"}
@@ -72,10 +72,11 @@ class GeometryAITests(unittest.TestCase):
              patch.object(geometry, "transcribe_chunks", return_value=transcripts) as transcribe, \
              patch.object(geometry, "assess_chunks", return_value=assessment):
             result = geometry.get_help("set", "problem", "box", user)
-            geometry.get_help("set", "problem", "hint", user)
+            repeated = geometry.get_help("set", "problem", "box", user)
         self.assertEqual(result["boxes"][0]["bbox"], [.2, .3, .22, .32])
         self.assertEqual(result["error_chunk_ids"], ["a"])
         self.assertEqual(result["transcriptions"][0]["text"], "2+2=5")
+        self.assertEqual(repeated["id"], result["id"])
         self.assertEqual(transcribe.call_count, 1)
 
 

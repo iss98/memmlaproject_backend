@@ -24,7 +24,7 @@ class GeometryTests(unittest.TestCase):
             ("geometry_problems", "p1"): {"stem": "삼각형의 넓이를 구하라", "solution": "밑변 곱하기 높이 나누기 2",
                                            "answer": "12", "scaffolding": "높이를 찾아보세요.", "image_url": "",
                                            "created_at": "2026-01-01", "created_by": "teacher"},
-            ("geometry_sets", "s1"): {"name": "형성 1", "kind": "formative", "problem_ids": ["p1"], "group_ids": ["group-a"]},
+            ("geometry_sets", "s1"): {"name": "형성 1", "kind": "formative", "problem_ids": ["p1"], "group_ids": ["group-a"], "scaffold_scheme_version": 1, "scaffold_rotation_by_student": {"student-a": 0}},
         })
         self.store.batch = lambda: Transaction(self.store)
         patcher = patch.object(geometry, "db", return_value=self.store)
@@ -36,6 +36,7 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(result["problems"][0]["stem"], "삼각형의 넓이를 구하라")
         self.assertNotIn("solution", result["problems"][0])
         self.assertNotIn("scaffolding", result["problems"][0])
+        self.assertNotIn("scaffold_rotation_by_student", geometry.my_sets(self.student)[0])
         geometry.save_answer("s1", "p1", geometry.AnswerIn(answer="12"), self.student)
         self.assertEqual(geometry.student_set("s1", self.student)["problems"][0]["answer"], "12")
         with self.assertRaises(HTTPException) as denied:
@@ -152,6 +153,85 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(geometry.get_help("s1", "p1", "fixed", self.student)["message"], "높이를 찾아보세요.")
         detail = geometry.attempt_detail("group-a", "s1_student-a_p1", self.teacher)
         self.assertEqual(detail["problem"]["stem"], "삼각형의 넓이를 구하라")
+
+    def test_four_way_assignment_balances_each_problem_and_never_repeats(self):
+        for number in range(2, 9):
+            self.store.documents[("geometry_problems", f"p{number}")] = {
+                "stem": f"문제 {number}", "solution": "풀이", "answer": "1", "scaffolding": "고정 도움"}
+        for letter in "bcd":
+            self.store.documents[("users", f"student-{letter}")] = {
+                "role": "student", "group_id": "group-a", "display_name": letter}
+        with self.assertRaises(HTTPException) as invalid:
+            geometry.create_set(geometry.SetIn(name="셋", kind="formative",
+                                              problem_ids=["p1", "p2", "p3"], group_ids=["group-a"]), self.teacher)
+        self.assertEqual(invalid.exception.status_code, 400)
+        study_set = geometry.create_set(geometry.SetIn(name="셋", kind="formative",
+                                                      problem_ids=[f"p{n}" for n in range(1, 9)],
+                                                      group_ids=["group-a"]), self.teacher)
+        self.assertEqual(set(study_set["scaffold_rotation_by_student"].values()), {0, 1, 2, 3})
+        for student_id in study_set["scaffold_rotation_by_student"]:
+            kinds = [geometry.scaffold_kind(study_set, problem_id, student_id) for problem_id in study_set["problem_ids"]]
+            self.assertEqual(set(kinds[:4]), set(geometry.SCAFFOLD_KINDS))
+            self.assertEqual(set(kinds[4:]), set(geometry.SCAFFOLD_KINDS))
+            self.assertTrue(all(left != right for left, right in zip(kinds, kinds[1:])))
+        for problem_id in study_set["problem_ids"]:
+            self.assertEqual({geometry.scaffold_kind(study_set, problem_id, student_id)
+                              for student_id in study_set["scaffold_rotation_by_student"]}, set(geometry.SCAFFOLD_KINDS))
+        self.store.documents[("geometry_problems", "p2")]["scaffolding"] = ""
+        with self.assertRaises(HTTPException):
+            geometry.create_set(geometry.SetIn(name="셋", kind="formative",
+                                              problem_ids=["p1", "p2", "p3", "p4"], group_ids=["group-a"]), self.teacher)
+
+    def test_formative_requires_assigned_help_then_submission_and_rating(self):
+        with self.assertRaises(HTTPException) as missing_help:
+            geometry.submit_problem("s1", "p1", geometry.AnswerIn(answer="12"), self.student)
+        self.assertEqual(missing_help.exception.status_code, 409)
+        with self.assertRaises(HTTPException) as early_rating:
+            geometry.rate_helpfulness("s1", "p1", geometry.HelpfulnessIn(rating=3), self.student)
+        self.assertEqual(early_rating.exception.status_code, 409)
+        with self.assertRaises(HTTPException) as wrong_kind:
+            geometry.get_help("s1", "p1", "hint", self.student)
+        self.assertEqual(wrong_kind.exception.status_code, 403)
+        help_item = geometry.get_assigned_help("s1", "p1", self.student)
+        self.assertEqual(help_item["kind"], "fixed")
+        self.assertEqual(geometry.get_assigned_help("s1", "p1", self.student)["id"], help_item["id"])
+        submitted = geometry.submit_problem("s1", "p1", geometry.AnswerIn(answer=" 12 "), self.student)
+        self.assertEqual(submitted["answer"], "12")
+        self.assertEqual(geometry.submit_problem("s1", "p1", geometry.AnswerIn(answer="12"), self.student), submitted)
+        visible = geometry.student_set("s1", self.student)["problems"][0]
+        self.assertEqual(visible["submitted_at"], submitted["submitted_at"])
+        self.assertEqual(visible["help"]["kind"], "fixed")
+        self.store.documents[("geometry_problems", "p2")] = {"stem": "두 번째 문제", "solution": "풀이", "answer": "1"}
+        self.store.documents[("geometry_sets", "s1")]["problem_ids"].append("p2")
+        with self.assertRaises(HTTPException) as rating_required:
+            geometry.student_events("s1", "p2", self.student)
+        self.assertEqual(rating_required.exception.status_code, 409)
+        with self.assertRaises(HTTPException):
+            geometry.save_answer("s1", "p1", geometry.AnswerIn(answer="13"), self.student)
+        with self.assertRaises(HTTPException):
+            geometry.get_assigned_help("s1", "p1", self.student)
+        rated = geometry.rate_helpfulness("s1", "p1", geometry.HelpfulnessIn(rating=3), self.student)
+        self.assertEqual(rated["rating"], 3)
+        self.assertEqual(geometry.student_events("s1", "p2", self.student), [])
+        with self.assertRaises(HTTPException):
+            geometry.rate_helpfulness("s1", "p1", geometry.HelpfulnessIn(rating=4), self.student)
+        results = geometry.group_results("group-a", self.teacher)
+        self.assertEqual(results["allocations"][0]["kind"], "fixed")
+        self.assertEqual(results["attempts"][0]["helpfulness_rating"], 3)
+
+    def test_assigned_formative_problem_cannot_lose_fixed_scaffold(self):
+        body = geometry.ProblemIn(stem="문제", solution="풀이", answer="1", difficulty="easy", scaffolding="")
+        with self.assertRaises(HTTPException) as denied:
+            geometry.update_problem("p1", body, self.teacher)
+        self.assertEqual(denied.exception.status_code, 409)
+
+    def test_summative_submission_does_not_require_help(self):
+        self.store.documents[("geometry_sets", "s1")]["kind"] = "summative"
+        result = geometry.submit_problem("s1", "p1", geometry.AnswerIn(answer="12"), self.student)
+        self.assertTrue(result["submitted_at"])
+        with self.assertRaises(HTTPException) as denied:
+            geometry.rate_helpfulness("s1", "p1", geometry.HelpfulnessIn(rating=2), self.student)
+        self.assertEqual(denied.exception.status_code, 403)
 
 
 if __name__ == "__main__":

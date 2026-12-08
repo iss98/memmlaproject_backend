@@ -96,6 +96,23 @@ class AnswerIn(BaseModel):
     answer: str = Field(max_length=2000)
 
 
+class HelpfulnessIn(BaseModel):
+    rating: Literal[1, 2, 3, 4]
+
+
+SCAFFOLD_KINDS = ("fixed", "hint", "box", "error")
+
+
+def scaffold_kind(study_set, problem_id, student_id):
+    if study_set["kind"] != "formative":
+        return None
+    rotation = study_set.get("scaffold_rotation_by_student", {}).get(student_id)
+    if rotation is None:
+        digest = hashlib.sha256(f'{study_set["id"]}:{student_id}'.encode()).digest()
+        rotation = int.from_bytes(digest[:4], "big") % 4
+    return SCAFFOLD_KINDS[(study_set["problem_ids"].index(problem_id) + rotation) % 4]
+
+
 def editor_groups(user):
     return None if user["role"] == "admin" else set(user.get("group_ids", []))
 
@@ -205,6 +222,11 @@ def update_problem(problem_id: str, body: ProblemIn, _user=Depends(require_edito
     ref = store.collection("geometry_problems").document(problem_id)
     if not ref.get().exists:
         raise HTTPException(404, "기하 문제를 찾을 수 없습니다.")
+    if not body.scaffolding.strip() and any(
+        snap.get("kind") == "formative" and problem_id in snap.get("problem_ids")
+        for snap in store.collection("geometry_sets").stream()
+    ):
+        raise HTTPException(409, "형성평가 세트에 배정된 문제는 고정 스캐폴딩 문구를 비울 수 없습니다.")
     ref.set({**problem_fields(body, store), "updated_at": now()}, merge=True)
     return record(ref.get())
 
@@ -280,11 +302,23 @@ def create_set(body: SetIn, user=Depends(require_editor)):
             raise HTTPException(403, "담당하지 않는 그룹입니다.")
         if not store.collection("groups").document(group_id).get().exists:
             raise HTTPException(400, "선택한 그룹이 없습니다.")
+    if len(body.problem_ids) % 4:
+        raise HTTPException(400, "문제 세트는 4의 배수로 문제를 선택하세요.")
     for problem_id in body.problem_ids:
-        if not store.collection("geometry_problems").document(problem_id).get().exists:
+        problem_snap = store.collection("geometry_problems").document(problem_id).get()
+        if not problem_snap.exists:
             raise HTTPException(400, "선택한 문제가 없습니다.")
+        if body.kind == "formative" and not (problem_snap.to_dict() or {}).get("scaffolding", "").strip():
+            raise HTTPException(400, "형성평가의 모든 문제에 고정 스캐폴딩 문구를 입력하세요.")
     ref = store.collection("geometry_sets").document()
-    item = {**body.model_dump(), "name": body.name.strip(), "created_by": user["id"], "created_at": now()}
+    rotations = {}
+    for group_id in body.group_ids:
+        students = sorted(s.id for s in store.collection("users").where("group_id", "==", group_id).stream()
+                          if (s.to_dict() or {}).get("role") == "student")
+        rotations.update({student_id: index % 4 for index, student_id in enumerate(students)})
+    item = {**body.model_dump(), "name": body.name.strip(), "scaffold_scheme_version": 1,
+            "scaffold_rotation_by_student": rotations,
+            "created_by": user["id"], "created_at": now()}
     ref.set(item)
     return {"id": ref.id, **item}
 
@@ -305,11 +339,20 @@ def assigned_problem(set_id, problem_id, user):
     study_set = assigned_set(set_id, user)
     if problem_id not in study_set["problem_ids"]:
         raise HTTPException(404, "세트에 없는 문제입니다.")
+    if study_set["kind"] == "formative":
+        progress = set_progress_ref(set_id, user["id"]).get().to_dict() or {}
+        pending_problem_id = progress.get("pending_rating_problem_id")
+        if pending_problem_id and pending_problem_id != problem_id:
+            raise HTTPException(409, "제출한 문제의 도움 정도를 먼저 응답하세요.")
     return study_set
 
 
 def attempt_ref(set_id, problem_id, user_id):
     return db().collection("geometry_attempts").document(f"{set_id}_{user_id}_{problem_id}")
+
+
+def set_progress_ref(set_id, user_id):
+    return db().collection("geometry_set_progress").document(f"{set_id}_{user_id}")
 
 
 def attempt_problem(ref, problem_id):
@@ -326,7 +369,9 @@ def attempt_problem(ref, problem_id):
 def my_sets(user=Depends(principal)):
     if user["role"] != "student":
         raise HTTPException(403, "학생만 볼 수 있습니다.")
-    return [{"id": s.id, **s.to_dict()} for s in db().collection("geometry_sets").stream()
+    return [{"id": s.id, "name": s.get("name"), "kind": s.get("kind"),
+             "problem_ids": s.get("problem_ids")}
+            for s in db().collection("geometry_sets").stream()
             if user.get("group_id") in s.to_dict().get("group_ids", [])]
 
 
@@ -338,8 +383,12 @@ def student_set(set_id: str, user=Depends(principal)):
         ref = attempt_ref(set_id, problem_id, user["id"])
         item, _ = attempt_problem(ref, problem_id)
         attempt = ref.get().to_dict() or {}
+        helps = [record(s) for s in ref.collection("helps").stream()]
         problems.append({"id": problem_id, "stem": item["stem"], "image_url": item.get("image_url", ""),
-                         "answer": attempt.get("answer", ""), "answer_saved_at": attempt.get("answer_saved_at")})
+                         "answer": attempt.get("answer", ""), "answer_saved_at": attempt.get("answer_saved_at"),
+                         "submitted_at": attempt.get("submitted_at"),
+                         "helpfulness_rating": attempt.get("helpfulness_rating"),
+                         "help": helps[0] if helps else None})
     return {"id": set_id, "name": study_set["name"], "kind": study_set["kind"], "problems": problems}
 
 
@@ -354,6 +403,8 @@ def student_events(set_id: str, problem_id: str, user=Depends(principal)):
 def add_event(set_id: str, problem_id: str, body: EventIn, user=Depends(principal)):
     assigned_problem(set_id, problem_id, user)
     ref = attempt_ref(set_id, problem_id, user["id"])
+    if (ref.get().to_dict() or {}).get("submitted_at"):
+        raise HTTPException(409, "제출한 문제는 수정할 수 없습니다.")
     problem, first_activity = attempt_problem(ref, problem_id)
     events = ref.collection("events")
     existing = events.document(body.id).get()
@@ -378,6 +429,8 @@ def add_event(set_id: str, problem_id: str, body: EventIn, user=Depends(principa
 def save_answer(set_id: str, problem_id: str, body: AnswerIn, user=Depends(principal)):
     assigned_problem(set_id, problem_id, user)
     ref = attempt_ref(set_id, problem_id, user["id"])
+    if (ref.get().to_dict() or {}).get("submitted_at"):
+        raise HTTPException(409, "제출한 문제는 수정할 수 없습니다.")
     problem, first_activity = attempt_problem(ref, problem_id)
     item = {"set_id": set_id, "problem_id": problem_id, "student_id": user["id"],
             "group_id": user.get("group_id"), "answer": body.answer, "answer_saved_at": now(),
@@ -386,14 +439,86 @@ def save_answer(set_id: str, problem_id: str, body: AnswerIn, user=Depends(princ
     return {key: value for key, value in item.items() if key != "problem_snapshot"}
 
 
+@router.post("/sets/{set_id}/problems/{problem_id}/submit")
+def submit_problem(set_id: str, problem_id: str, body: AnswerIn, user=Depends(principal)):
+    study_set = assigned_problem(set_id, problem_id, user)
+    answer = body.answer.strip()
+    if not answer:
+        raise HTTPException(400, "정답을 입력한 뒤 제출하세요.")
+    ref = attempt_ref(set_id, problem_id, user["id"])
+    attempt = ref.get().to_dict() or {}
+    if attempt.get("submitted_at"):
+        if attempt.get("answer") == answer:
+            return {"answer": answer, "submitted_at": attempt["submitted_at"]}
+        raise HTTPException(409, "이미 제출한 문제입니다.")
+    if study_set["kind"] == "formative":
+        received_kind = attempt.get("help_kind")
+        if not received_kind and not study_set.get("scaffold_scheme_version"):
+            previous = [record(s) for s in ref.collection("helps").stream()]
+            received_kind = previous[0].get("kind") if previous else None
+        if not received_kind or (study_set.get("scaffold_scheme_version") and
+                                 received_kind != scaffold_kind(study_set, problem_id, user["id"])):
+            raise HTTPException(409, "도움을 받은 뒤 제출하세요.")
+    problem, first_activity = attempt_problem(ref, problem_id)
+    fields = {"set_id": set_id, "problem_id": problem_id, "student_id": user["id"],
+              "group_id": user.get("group_id"), "answer": answer, "answer_saved_at": now(),
+              "submitted_at": now(), **({"problem_snapshot": problem} if first_activity else {})}
+    batch = db().batch()
+    batch.set(ref, fields, merge=True)
+    if study_set["kind"] == "formative":
+        batch.set(set_progress_ref(set_id, user["id"]),
+                  {"set_id": set_id, "student_id": user["id"],
+                   "pending_rating_problem_id": problem_id, "updated_at": fields["submitted_at"]}, merge=True)
+    batch.commit()
+    return {"answer": answer, "submitted_at": fields["submitted_at"]}
+
+
+@router.put("/sets/{set_id}/problems/{problem_id}/helpfulness")
+def rate_helpfulness(set_id: str, problem_id: str, body: HelpfulnessIn, user=Depends(principal)):
+    study_set = assigned_problem(set_id, problem_id, user)
+    if study_set["kind"] != "formative":
+        raise HTTPException(403, "형성평가에서만 응답할 수 있습니다.")
+    ref = attempt_ref(set_id, problem_id, user["id"])
+    attempt = ref.get().to_dict() or {}
+    if not attempt.get("submitted_at"):
+        raise HTTPException(409, "문제를 제출한 뒤 응답하세요.")
+    if attempt.get("helpfulness_rating") is not None:
+        if attempt["helpfulness_rating"] == body.rating:
+            return {"rating": body.rating, "rated_at": attempt.get("helpfulness_rated_at")}
+        raise HTTPException(409, "이미 응답했습니다.")
+    rated_at = now()
+    batch = db().batch()
+    batch.set(ref, {"helpfulness_rating": body.rating, "helpfulness_rated_at": rated_at}, merge=True)
+    batch.set(set_progress_ref(set_id, user["id"]),
+              {"pending_rating_problem_id": None, "updated_at": rated_at}, merge=True)
+    batch.commit()
+    return {"rating": body.rating, "rated_at": rated_at}
+
+
+@router.post("/sets/{set_id}/problems/{problem_id}/help")
+def get_assigned_help(set_id: str, problem_id: str, user=Depends(principal)):
+    study_set = assigned_problem(set_id, problem_id, user)
+    if study_set["kind"] != "formative":
+        raise HTTPException(403, "총괄평가에는 도움받기가 없습니다.")
+    return get_help(set_id, problem_id, scaffold_kind(study_set, problem_id, user["id"]), user)
+
+
 @router.post("/sets/{set_id}/problems/{problem_id}/help/{kind}")
 def get_help(set_id: str, problem_id: str, kind: str, user=Depends(principal)):
     study_set = assigned_problem(set_id, problem_id, user)
     if study_set["kind"] != "formative":
         raise HTTPException(403, "총괄평가에는 도움받기가 없습니다.")
-    if kind not in {"fixed", "hint", "box", "error"}:
+    if kind not in SCAFFOLD_KINDS:
         raise HTTPException(404, "없는 도움 유형입니다.")
+    if kind != scaffold_kind(study_set, problem_id, user["id"]):
+        raise HTTPException(403, "이 문제에 배정된 도움 유형이 아닙니다.")
     ref = attempt_ref(set_id, problem_id, user["id"])
+    attempt = ref.get().to_dict() or {}
+    if attempt.get("submitted_at"):
+        raise HTTPException(409, "제출한 문제에서는 도움을 받을 수 없습니다.")
+    previous = [record(s) for s in ref.collection("helps").stream()]
+    if previous:
+        return previous[0]
     problem, first_activity = attempt_problem(ref, problem_id)
     if kind == "fixed":
         message = problem.get("scaffolding", "")
@@ -463,10 +588,11 @@ def get_help(set_id: str, problem_id: str, kind: str, user=Depends(principal)):
                 "transcriptions": [entry.model_dump() for entry in transcripts],
                 "vision_model": os.getenv("GEOMETRY_VISION_MODEL", "gpt-6.2-sol"),
                 "reasoning_model": os.getenv("GEOMETRY_REASONING_MODEL", "gpt-6.2-astra")}
-    help_ref = ref.collection("helps").document()
+    help_ref = ref.collection("helps").document("assigned")
     help_ref.set(item)
     ref.set({"set_id": set_id, "problem_id": problem_id, "student_id": user["id"],
-             "group_id": user.get("group_id"), "last_activity_at": item["provided_at"],
+             "group_id": user.get("group_id"), "last_activity_at": item["provided_at"], "help_kind": kind,
+             "help_received_at": item["provided_at"],
              **({"problem_snapshot": problem} if first_activity else {})}, merge=True)
     return {"id": help_ref.id, **item}
 
@@ -481,16 +607,27 @@ def group_results(group_id: str, user=Depends(require_editor)):
     sets = [record(s) for s in store.collection("geometry_sets").stream()
             if group_id in s.to_dict().get("group_ids", [])]
     attempts = []
+    allocations = []
     for study_set in sets:
         for student in students:
             for problem_id in study_set["problem_ids"]:
+                if study_set["kind"] == "formative":
+                    allocations.append({"set_id": study_set["id"], "student_id": student["id"],
+                                        "problem_id": problem_id,
+                                        "kind": scaffold_kind(study_set, problem_id, student["id"])})
                 snap = attempt_ref(study_set["id"], problem_id, student["id"]).get()
                 if snap.exists:
                     item = record(snap)
                     item.pop("problem_snapshot", None)
-                    item["help_count"] = sum(1 for _ in snap.reference.collection("helps").stream())
+                    helps = [record(help_snap) for help_snap in snap.reference.collection("helps").stream()]
+                    item["help_count"] = len(helps)
+                    if not item.get("help_kind") and helps:
+                        item["help_kind"] = helps[0].get("kind")
                     attempts.append(item)
-    return {"students": students, "sets": sets, "attempts": attempts}
+    return {"students": students,
+            "sets": [{key: value for key, value in study_set.items()
+                      if key != "scaffold_rotation_by_student"} for study_set in sets],
+            "attempts": attempts, "allocations": allocations}
 
 
 @router.get("/groups/{group_id}/attempts/{attempt_id}")
