@@ -1087,3 +1087,8 @@ def affective_results(survey_id: str, user=Depends(require_editor)):
                           "answers": response.get("answers", {}), "submitted_at": response.get("submitted_at")})
     return {"survey": {"id": survey_id, "title": survey["title"], "pages": survey["pages"],
                        "likert_labels": survey["likert_labels"]}, "responses": responses}
+
+
+from .geometry import router as geometry_router
+
+app.include_router(geometry_router)

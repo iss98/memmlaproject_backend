@@ -1,6 +1,8 @@
 # 수학 학습 플랫폼 백엔드
 
-Python/FastAPI 백엔드입니다. Firebase Authentication 토큰을 검증하고 Firestore에서 계정, 그룹, 모델링 문제·세트·소그룹, 대화 및 진행 상황을 관리합니다. 모델링 데이터는 `modeling_problems`, `modeling_sets`, `modeling_subgroups` 컬렉션에 분리해 저장합니다. 단계별 선호도, 입력 상태, 개인 대화의 대기 종료 시각도 저장합니다. 기하 문제 데이터는 추후 별도 컬렉션을 사용합니다. 문제 사진은 Google Cloud Storage에 저장합니다. 프런트엔드는 별도 저장소로 관리합니다.
+Python/FastAPI 백엔드입니다. Firebase Authentication 토큰을 검증하고 Firestore에서 계정, 그룹, 모델링 문제·세트·소그룹, 대화 및 진행 상황을 관리합니다. 모델링 데이터는 `modeling_problems`, `modeling_sets`, `modeling_subgroups` 컬렉션에 분리해 저장합니다. 단계별 선호도, 입력 상태, 개인 대화의 대기 종료 시각도 저장합니다. 문제 사진은 Google Cloud Storage에 저장합니다. 프런트엔드는 별도 저장소로 관리합니다.
+
+기하 문제는 `geometry_problems`, `geometry_sets`, `geometry_attempts`에 저장합니다. 획·지우기 이벤트와 제공된 도움은 각 학생 풀이 문서의 `events`, `helps` 하위 컬렉션에 기록합니다. 문제 등록, Excel `.xlsx` 일괄 등록(한 번에 최대 200개), 그룹별 세트 배정, 학생 풀이와 교사 조회 API는 `/geometry` 아래에 있습니다. 학생에게는 풀이·정답 원문이 노출되지 않습니다. 현재 도움 API는 고정 스캐폴딩 문구만 제공하며 나머지 세 가지 AI 도움은 판정 규칙이 정해질 때까지 응답하지 않습니다.
 
 정의적 영역 설문은 `affective_factors`, `affective_surveys`, `affective_responses` 컬렉션을 사용합니다. 교사·관리자가 factor와 설문을 만들고 그룹을 배정합니다. 해당 그룹에 새로 들어온 학생도 자동으로 설문에 참여할 수 있습니다. 학생에게는 페이지별 문항 순서를 섞어서 보여 주며 마지막 페이지 저장 시 제출합니다. 구성과 현재 규칙은 주 작업 공간의 `AFFECTIVE_SURVEY.md`를 참조하세요.
 

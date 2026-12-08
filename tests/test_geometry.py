@@ -1,0 +1,93 @@
+import io
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from fastapi import HTTPException
+from openpyxl import Workbook
+
+from app import geometry
+from test_peer_chat import MemoryFirestore, Transaction
+
+
+class GeometryTests(unittest.TestCase):
+    student = {"id": "student-a", "role": "student", "group_id": "group-a"}
+    teacher = {"id": "teacher", "role": "teacher", "group_ids": ["group-a"]}
+
+    def setUp(self):
+        self.store = MemoryFirestore({
+            ("groups", "group-a"): {"name": "A"},
+            ("groups", "group-b"): {"name": "B"},
+            ("users", "student-a"): {"role": "student", "group_id": "group-a", "display_name": "가"},
+            ("geometry_problems", "p1"): {"stem": "삼각형의 넓이를 구하라", "solution": "밑변 곱하기 높이 나누기 2",
+                                           "answer": "12", "scaffolding": "높이를 찾아보세요.", "image_url": ""},
+            ("geometry_sets", "s1"): {"name": "형성 1", "kind": "formative", "problem_ids": ["p1"], "group_ids": ["group-a"]},
+        })
+        self.store.batch = lambda: Transaction(self.store)
+        patcher = patch.object(geometry, "db", return_value=self.store)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_student_sees_question_and_own_answer_without_solution(self):
+        result = geometry.student_set("s1", self.student)
+        self.assertEqual(result["problems"][0]["stem"], "삼각형의 넓이를 구하라")
+        self.assertNotIn("solution", result["problems"][0])
+        self.assertNotIn("scaffolding", result["problems"][0])
+        geometry.save_answer("s1", "p1", geometry.AnswerIn(answer="12"), self.student)
+        self.assertEqual(geometry.student_set("s1", self.student)["problems"][0]["answer"], "12")
+        with self.assertRaises(HTTPException) as denied:
+            geometry.student_set("s1", {"id": "student-b", "role": "student", "group_id": "group-b"})
+        self.assertEqual(denied.exception.status_code, 403)
+
+    def test_strokes_erases_and_help_are_time_stamped_and_visible_to_teacher(self):
+        stroke_id = "11111111-1111-4111-8111-111111111111"
+        erase_id = "22222222-2222-4222-8222-222222222222"
+        point = geometry.PointIn(x=.25, y=.4, t=123)
+        stroke = geometry.EventIn(id=stroke_id, type="stroke", points=[point],
+                                  started_at="2026-12-08T01:00:00Z", ended_at="2026-12-08T01:00:01Z")
+        geometry.add_event("s1", "p1", stroke, self.student)
+        geometry.add_event("s1", "p1", stroke, self.student)
+        geometry.add_event("s1", "p1", geometry.EventIn(id=erase_id, type="erase", stroke_id=stroke_id,
+                           started_at="2026-12-08T01:00:02Z", ended_at="2026-12-08T01:00:02Z"), self.student)
+        result = geometry.get_help("s1", "p1", "fixed", self.student)
+        self.assertEqual(result["message"], "높이를 찾아보세요.")
+        detail = geometry.attempt_detail("group-a", "s1_student-a_p1", self.teacher)
+        self.assertEqual([event["type"] for event in detail["events"]], ["stroke", "erase"])
+        self.assertEqual(len(detail["helps"]), 1)
+        self.assertEqual(detail["problem"]["stem"], "삼각형의 넓이를 구하라")
+
+    def test_summative_disallows_help_and_teacher_cannot_assign_other_group(self):
+        self.store.documents[("geometry_sets", "s1")]["kind"] = "summative"
+        with self.assertRaises(HTTPException) as denied:
+            geometry.get_help("s1", "p1", "fixed", self.student)
+        self.assertEqual(denied.exception.status_code, 403)
+        with self.assertRaises(HTTPException) as denied:
+            geometry.create_set(geometry.SetIn(name="B", kind="formative", problem_ids=["p1"], group_ids=["group-b"]), self.teacher)
+        self.assertEqual(denied.exception.status_code, 403)
+
+    def test_excel_import_is_validated_before_any_write(self):
+        workbook = Workbook()
+        sheet = workbook.active
+        headers = list(geometry.ProblemIn.model_fields)
+        sheet.append(headers)
+        sheet.append(["삼각형", "계산", "12", "힌트", "넓이", "높이 오류", "중", ""])
+        sheet.append(["", "계산", "13", "힌트", "넓이", "높이 오류", "중", ""])
+        stream = io.BytesIO(); workbook.save(stream)
+        upload = SimpleNamespace(filename="problems.xlsx", read=AsyncMock(return_value=stream.getvalue()))
+        with self.assertRaises(HTTPException) as invalid:
+            geometry.import_problems(upload, self.teacher).send(None)
+        self.assertEqual(invalid.exception.status_code, 400)
+        self.assertEqual(len(list(self.store.collection("geometry_problems").stream())), 1)
+
+        workbook = Workbook(); sheet = workbook.active; sheet.append(headers)
+        sheet.append(["삼각형", "계산", "12", "힌트", "넓이", "높이 오류", "중", ""])
+        stream = io.BytesIO(); workbook.save(stream)
+        upload = SimpleNamespace(filename="problems.xlsx", read=AsyncMock(return_value=stream.getvalue()))
+        with self.assertRaises(StopIteration) as completed:
+            geometry.import_problems(upload, self.teacher).send(None)
+        self.assertEqual(completed.exception.value["created"], 1)
+        self.assertEqual(len(list(self.store.collection("geometry_problems").stream())), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
