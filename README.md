@@ -2,7 +2,9 @@
 
 Python/FastAPI 백엔드입니다. Firebase Authentication 토큰을 검증하고 Firestore에서 계정, 그룹, 모델링 문제·세트·소그룹, 대화 및 진행 상황을 관리합니다. 모델링 데이터는 `modeling_problems`, `modeling_sets`, `modeling_subgroups` 컬렉션에 분리해 저장합니다. 단계별 선호도, 입력 상태, 개인 대화의 대기 종료 시각도 저장합니다. 문제 사진은 Google Cloud Storage에 저장합니다. 프런트엔드는 별도 저장소로 관리합니다.
 
-기하 문제는 `geometry_problems`, `geometry_sets`, `geometry_attempts`에 저장합니다. 획·지우기 이벤트와 제공된 도움은 각 학생 풀이 문서의 `events`, `helps` 하위 컬렉션에 기록합니다. 문제 등록, Excel `.xlsx` 일괄 등록(한 번에 최대 200개), 그룹별 세트 배정, 학생 풀이와 교사 조회 API는 `/geometry` 아래에 있습니다. 학생에게는 풀이·정답 원문이 노출되지 않습니다. 현재 도움 API는 고정 스캐폴딩 문구만 제공하며 나머지 세 가지 AI 도움은 판정 규칙이 정해질 때까지 응답하지 않습니다.
+기하 문제는 `geometry_problems`, `geometry_sets`, `geometry_attempts`에 저장합니다. 획·지우기 이벤트와 제공된 도움은 각 학생 풀이 문서의 `events`, `helps` 하위 컬렉션에 기록합니다. 문제 등록, Excel `.xlsx` 일괄 등록(한 번에 최대 200개), 그룹별 세트 배정, 학생 풀이와 교사 조회 API는 `/geometry` 아래에 있습니다. 학생에게는 교사용 풀이·정답 원문이 노출되지 않습니다.
+
+형성평가의 AI 도움은 살아 있는 획을 시간·박스 거리로 청크화하고 청크별 PNG를 이미지 입력 모델로 전사한 뒤, 전사 텍스트와 문제 자료로 힌트·오류를 판단합니다. 모델의 오류 청크 ID를 서버가 저장한 좌표에 연결해 빨간 박스를 표시합니다. 기본 전사 모델은 `gpt-6.2-sol`, 판단 모델은 `gpt-6.2-astra`입니다. `OPENAI_API_KEY`를 설정하고 필요하면 `GEOMETRY_VISION_MODEL`, `GEOMETRY_REASONING_MODEL`로 변경하세요. AI 결과는 자동 채점의 확정 근거가 아니며 실험용으로 검증해야 합니다.
 
 정의적 영역 설문은 `affective_factors`, `affective_surveys`, `affective_responses` 컬렉션을 사용합니다. 교사·관리자가 factor와 설문을 만들고 그룹을 배정합니다. 해당 그룹에 새로 들어온 학생도 자동으로 설문에 참여할 수 있습니다. 학생에게는 페이지별 문항 순서를 섞어서 보여 주며 마지막 페이지 저장 시 제출합니다. 구성과 현재 규칙은 주 작업 공간의 `AFFECTIVE_SURVEY.md`를 참조하세요.
 

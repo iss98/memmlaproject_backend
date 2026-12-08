@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import io
+import hashlib
+import logging
+import os
 import re
 from datetime import datetime, timezone
 from typing import Literal
@@ -10,8 +13,12 @@ from typing import Literal
 from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
 from openpyxl import load_workbook
 from pydantic import BaseModel, Field
+from google.cloud import storage
+
+from .geometry_ai import ChunkTranscript, assess_chunks, chunk_strokes, feedback_message, public_chunk, transcribe_chunks
 
 router = APIRouter(prefix="/geometry", tags=["geometry"])
+logger = logging.getLogger(__name__)
 
 
 def db():
@@ -268,15 +275,79 @@ def get_help(set_id: str, problem_id: str, kind: str, user=Depends(principal)):
     study_set = assigned_problem(set_id, problem_id, user)
     if study_set["kind"] != "formative":
         raise HTTPException(403, "총괄평가에는 도움받기가 없습니다.")
-    if kind != "fixed":
-        raise HTTPException(501, "이 도움은 판정 규칙이 정해진 뒤 제공됩니다.")
+    if kind not in {"fixed", "hint", "box", "error"}:
+        raise HTTPException(404, "없는 도움 유형입니다.")
     problem = db().collection("geometry_problems").document(problem_id).get().to_dict() or {}
-    message = problem.get("scaffolding", "")
-    if not message:
-        raise HTTPException(409, "이 문제에 등록된 스캐폴딩 문구가 없습니다.")
     ref = attempt_ref(set_id, problem_id, user["id"])
+    if kind == "fixed":
+        message = problem.get("scaffolding", "")
+        if not message:
+            raise HTTPException(409, "이 문제에 등록된 스캐폴딩 문구가 없습니다.")
+        item = {"kind": kind, "message": message, "provided_at": now(), "boxes": []}
+    else:
+        if not os.getenv("OPENAI_API_KEY"):
+            raise HTTPException(503, "OPENAI_API_KEY 설정이 필요합니다.")
+        events = sorted([record(s) for s in ref.collection("events").stream()],
+                        key=lambda event: (event.get("received_at", ""), event["id"]))
+        chunks = chunk_strokes(events)
+        if not chunks:
+            raise HTTPException(409, "손글씨 풀이를 먼저 작성하세요.")
+        event_ids = {event["id"] for event in events}
+        problem_image = None
+        if problem.get("image_url"):
+            bucket_name = os.getenv("IMAGE_BUCKET")
+            if not bucket_name:
+                raise HTTPException(503, "문제 그림을 읽기 위한 IMAGE_BUCKET 설정이 필요합니다.")
+            asset_id = problem["image_url"]
+            mime = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}[asset_id.split(".")[-1]]
+            try:
+                data = storage.Client().bucket(bucket_name).blob(f"modeling/{asset_id}").download_as_bytes()
+                problem_image = (data, mime)
+            except Exception:
+                logger.warning("Geometry problem image could not be loaded")
+                raise HTTPException(503, "문제 그림을 읽지 못했습니다.") from None
+        try:
+            vision_model = os.getenv("GEOMETRY_VISION_MODEL", "gpt-6.2-sol")
+            cache = ref.collection("transcriptions")
+            cached = {}
+            missing = []
+            for chunk in chunks:
+                fingerprint = hashlib.sha256((vision_model + ":" + ":".join(chunk["stroke_ids"])).encode()).hexdigest()
+                chunk["fingerprint"] = fingerprint
+                saved = cache.document(fingerprint).get().to_dict()
+                if saved:
+                    cached[chunk["id"]] = ChunkTranscript(chunk_id=chunk["id"], text=saved["text"],
+                                                            uncertain=saved["uncertain"])
+                else:
+                    missing.append(chunk)
+            if missing:
+                for entry in transcribe_chunks(missing):
+                    cached[entry.chunk_id] = entry
+            transcripts = [cached[chunk["id"]] for chunk in chunks]
+            for chunk in missing:
+                entry = cached[chunk["id"]]
+                cache.document(chunk["fingerprint"]).set({"chunk_id": chunk["id"], "stroke_ids": chunk["stroke_ids"],
+                                                           "text": entry.text, "uncertain": entry.uncertain,
+                                                           "model": vision_model, "created_at": now()})
+            own_answer = ref.get().to_dict() or {}
+            assessment = assess_chunks({**problem, "student_answer": own_answer.get("answer", "")},
+                                       transcripts, kind, problem_image)
+        except Exception:
+            logger.exception("Geometry AI help failed")
+            raise HTTPException(503, "AI 도움을 생성하지 못했습니다. 잠시 후 다시 시도하세요.") from None
+        current_ids = {snap.id for snap in ref.collection("events").stream()}
+        if current_ids != event_ids:
+            raise HTTPException(409, "분석 중 풀이가 바뀌었습니다. 도움을 다시 요청하세요.")
+        boxes = [public_chunk(chunk) for chunk in chunks if chunk["id"] in assessment.error_chunk_ids]
+        if kind != "box" or assessment.status != "incorrect":
+            boxes = []
+        item = {"kind": kind, "message": feedback_message(assessment, kind), "provided_at": now(),
+                "status": assessment.status, "boxes": boxes, "error_chunk_ids": assessment.error_chunk_ids,
+                "chunks": [public_chunk(chunk) for chunk in chunks],
+                "transcriptions": [entry.model_dump() for entry in transcripts],
+                "vision_model": os.getenv("GEOMETRY_VISION_MODEL", "gpt-6.2-sol"),
+                "reasoning_model": os.getenv("GEOMETRY_REASONING_MODEL", "gpt-6.2-astra")}
     help_ref = ref.collection("helps").document()
-    item = {"kind": kind, "message": message, "provided_at": now()}
     help_ref.set(item)
     ref.set({"set_id": set_id, "problem_id": problem_id, "student_id": user["id"],
              "group_id": user.get("group_id"), "last_activity_at": item["provided_at"]}, merge=True)
