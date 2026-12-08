@@ -226,6 +226,23 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(results["allocations"][0]["kind"], "fixed")
         self.assertEqual(results["attempts"][0]["helpfulness_rating"], 3)
 
+    def test_handwriting_is_locked_after_help_is_received(self):
+        stroke_id = "11111111-1111-4111-8111-111111111111"
+        stroke = geometry.EventIn(id=stroke_id, type="stroke", points=[geometry.PointIn(x=.2, y=.3, t=1)],
+                                  started_at="2026-12-08T01:00:00Z", ended_at="2026-12-08T01:00:01Z")
+        geometry.add_event("s1", "p1", stroke, self.student)
+        geometry.get_assigned_help("s1", "p1", self.student)
+        next_stroke = geometry.EventIn(id="22222222-2222-4222-8222-222222222222", type="stroke",
+                                       points=[geometry.PointIn(x=.4, y=.5, t=2)],
+                                       started_at="2026-12-08T01:00:02Z", ended_at="2026-12-08T01:00:03Z")
+        erase = geometry.EventIn(id="33333333-3333-4333-8333-333333333333", type="erase", stroke_id=stroke_id,
+                                 started_at="2026-12-08T01:00:04Z", ended_at="2026-12-08T01:00:04Z")
+        for event in (next_stroke, erase):
+            with self.assertRaises(HTTPException) as locked:
+                geometry.add_event("s1", "p1", event, self.student)
+            self.assertEqual(locked.exception.status_code, 409)
+        self.assertEqual(len(geometry.student_events("s1", "p1", self.student)), 1)
+
     def test_assigned_formative_problem_cannot_lose_fixed_scaffold(self):
         body = geometry.ProblemIn(stem="문제", solution="풀이", answer="1", difficulty="easy", scaffolding="")
         with self.assertRaises(HTTPException) as denied:

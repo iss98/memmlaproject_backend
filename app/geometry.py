@@ -435,10 +435,15 @@ def student_events(set_id: str, problem_id: str, user=Depends(principal)):
 
 @router.post("/sets/{set_id}/problems/{problem_id}/events")
 def add_event(set_id: str, problem_id: str, body: EventIn, user=Depends(principal)):
-    assigned_problem(set_id, problem_id, user)
+    study_set = assigned_problem(set_id, problem_id, user)
     ref = attempt_ref(set_id, problem_id, user["id"])
-    if (ref.get().to_dict() or {}).get("submitted_at"):
+    attempt = ref.get().to_dict() or {}
+    if attempt.get("submitted_at"):
         raise HTTPException(409, "제출한 문제는 수정할 수 없습니다.")
+    if study_set["kind"] == "formative" and (
+        attempt.get("help_kind") or any(ref.collection("helps").limit(1).stream())
+    ):
+        raise HTTPException(409, "도움을 받은 뒤에는 손글씨를 수정할 수 없습니다.")
     problem, first_activity = attempt_problem(ref, problem_id)
     events = ref.collection("events")
     existing = events.document(body.id).get()
