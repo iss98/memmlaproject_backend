@@ -169,6 +169,13 @@ class GeometryTests(unittest.TestCase):
                                                       problem_ids=[f"p{n}" for n in range(1, 9)],
                                                       group_ids=["group-a"]), self.teacher)
         self.assertEqual(set(study_set["scaffold_rotation_by_student"].values()), {0, 1, 2, 3})
+        for position, student_id in enumerate(sorted(study_set["scaffold_rotation_by_student"])):
+            self.assertEqual(
+                [geometry.scaffold_kind(study_set, problem_id, student_id) for problem_id in study_set["problem_ids"][:4]],
+                [geometry.SCAFFOLD_KINDS[(index + position) % 4] for index in range(4)])
+            self.assertEqual([item["id"] for item in geometry.student_set(study_set["id"],
+                             {"id": student_id, "role": "student", "group_id": "group-a"})["problems"]],
+                             study_set["problem_ids"])
         for student_id in study_set["scaffold_rotation_by_student"]:
             kinds = [geometry.scaffold_kind(study_set, problem_id, student_id) for problem_id in study_set["problem_ids"]]
             self.assertEqual(set(kinds[:4]), set(geometry.SCAFFOLD_KINDS))
@@ -232,6 +239,60 @@ class GeometryTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as denied:
             geometry.rate_helpfulness("s1", "p1", geometry.HelpfulnessIn(rating=2), self.student)
         self.assertEqual(denied.exception.status_code, 403)
+
+    def test_set_can_be_edited_before_activity_and_only_renamed_after(self):
+        for number in range(2, 6):
+            self.store.documents[("geometry_problems", f"p{number}")] = {
+                "stem": f"문제 {number}", "solution": "풀이", "answer": "1", "scaffolding": "도움"}
+        body = geometry.SetIn(name="원래 이름", kind="formative", problem_ids=["p1", "p2", "p3", "p4"],
+                              group_ids=["group-a"])
+        created = geometry.create_set(body, self.teacher)
+        changed = geometry.SetIn(name="바뀐 이름", kind="summative", problem_ids=["p4", "p3", "p2", "p1"],
+                                 group_ids=["group-a"])
+        updated = geometry.update_set(created["id"], changed, self.teacher)
+        self.assertEqual(updated["problem_ids"], ["p4", "p3", "p2", "p1"])
+        self.assertEqual(updated["kind"], "summative")
+        self.assertEqual(updated["created_at"], created["created_at"])
+        self.assertFalse(next(item for item in geometry.editor(self.teacher)["sets"] if item["id"] == created["id"])["has_attempts"])
+        geometry.save_answer(created["id"], "p4", geometry.AnswerIn(answer="1"), self.student)
+        self.assertTrue(next(item for item in geometry.editor(self.teacher)["sets"] if item["id"] == created["id"])["has_attempts"])
+        renamed = geometry.SetIn(name="최종 이름", kind="summative", problem_ids=["p4", "p3", "p2", "p1"],
+                                 group_ids=["group-a"])
+        self.assertEqual(geometry.update_set(created["id"], renamed, self.teacher)["name"], "최종 이름")
+        with self.assertRaises(HTTPException) as locked:
+            geometry.update_set(created["id"], body, self.teacher)
+        self.assertEqual(locked.exception.status_code, 409)
+        with self.assertRaises(HTTPException) as missing:
+            geometry.update_set("missing", body, self.teacher)
+        self.assertEqual(missing.exception.status_code, 404)
+
+    def test_legacy_set_name_can_be_edited_without_rebalancing(self):
+        body = geometry.SetIn(name="새 이름", kind="formative", problem_ids=["p1"], group_ids=["group-a"])
+        updated = geometry.update_set("s1", body, self.teacher)
+        self.assertEqual(updated["name"], "새 이름")
+        self.assertEqual(updated["scaffold_rotation_by_student"], {"student-a": 0})
+
+    def test_unstarted_set_can_change_groups_and_rebuild_student_rotations(self):
+        for number in range(2, 5):
+            self.store.documents[("geometry_problems", f"p{number}")] = {
+                "stem": f"문제 {number}", "solution": "풀이", "answer": "1", "scaffolding": "도움"}
+        self.store.documents[("users", "student-b")] = {"role": "student", "group_id": "group-b"}
+        admin = {"id": "admin", "role": "admin"}
+        original = geometry.SetIn(name="이동 전", kind="formative", problem_ids=["p1", "p2", "p3", "p4"],
+                                  group_ids=["group-a"])
+        created = geometry.create_set(original, admin)
+        moved = geometry.SetIn(name="이동 후", kind="formative", problem_ids=original.problem_ids,
+                               group_ids=["group-b"])
+        with self.assertRaises(HTTPException) as denied:
+            geometry.update_set(created["id"], moved, self.teacher)
+        self.assertEqual(denied.exception.status_code, 403)
+        updated = geometry.update_set(created["id"], moved, admin)
+        self.assertEqual(updated["scaffold_rotation_by_student"], {"student-b": 0})
+        self.assertEqual([item["id"] for item in geometry.student_set(created["id"],
+                         {"id": "student-b", "role": "student", "group_id": "group-b"})["problems"]],
+                         original.problem_ids)
+        with self.assertRaises(HTTPException):
+            geometry.student_set(created["id"], self.student)
 
 
 if __name__ == "__main__":

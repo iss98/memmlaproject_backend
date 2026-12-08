@@ -177,7 +177,9 @@ def editor(user=Depends(require_editor)):
         "problems": [record(s) for s in store.collection("geometry_problems").stream()],
         "attributes": [record(s) for s in catalog_collection(store, "attributes").stream()],
         "misconceptions": [record(s) for s in catalog_collection(store, "misconceptions").stream()],
-        "sets": [record(s) for s in store.collection("geometry_sets").stream()
+        "sets": [{**record(s), "has_attempts": set_has_attempts(store, s.id),
+                  "can_edit": allowed is None or set(s.to_dict().get("group_ids", [])) <= allowed}
+                 for s in store.collection("geometry_sets").stream()
                  if allowed is None or set(s.to_dict().get("group_ids", [])) & allowed],
         "groups": [record(s) for s in store.collection("groups").stream()
                    if allowed is None or s.id in allowed],
@@ -292,6 +294,18 @@ async def import_problems(file: UploadFile = File(...), user=Depends(require_edi
 @router.post("/sets")
 def create_set(body: SetIn, user=Depends(require_editor)):
     store = db()
+    fields = set_fields(body, user, store)
+    ref = store.collection("geometry_sets").document()
+    item = {**fields, "created_by": user["id"], "created_at": now()}
+    ref.set(item)
+    return {"id": ref.id, **item}
+
+
+def set_has_attempts(store, set_id):
+    return any(store.collection("geometry_attempts").where("set_id", "==", set_id).limit(1).stream())
+
+
+def set_fields(body: SetIn, user, store):
     if not body.name.strip():
         raise HTTPException(400, "세트 이름을 입력하세요.")
     if len(set(body.problem_ids)) != len(body.problem_ids) or len(set(body.group_ids)) != len(body.group_ids):
@@ -310,17 +324,37 @@ def create_set(body: SetIn, user=Depends(require_editor)):
             raise HTTPException(400, "선택한 문제가 없습니다.")
         if body.kind == "formative" and not (problem_snap.to_dict() or {}).get("scaffolding", "").strip():
             raise HTTPException(400, "형성평가의 모든 문제에 고정 스캐폴딩 문구를 입력하세요.")
-    ref = store.collection("geometry_sets").document()
     rotations = {}
     for group_id in body.group_ids:
         students = sorted(s.id for s in store.collection("users").where("group_id", "==", group_id).stream()
                           if (s.to_dict() or {}).get("role") == "student")
         rotations.update({student_id: index % 4 for index, student_id in enumerate(students)})
-    item = {**body.model_dump(), "name": body.name.strip(), "scaffold_scheme_version": 1,
-            "scaffold_rotation_by_student": rotations,
-            "created_by": user["id"], "created_at": now()}
-    ref.set(item)
-    return {"id": ref.id, **item}
+    return {**body.model_dump(), "name": body.name.strip(), "scaffold_scheme_version": 1,
+            "scaffold_rotation_by_student": rotations}
+
+
+@router.put("/sets/{set_id}")
+def update_set(set_id: str, body: SetIn, user=Depends(require_editor)):
+    store = db()
+    ref = store.collection("geometry_sets").document(set_id)
+    snap = ref.get()
+    if not snap.exists:
+        raise HTTPException(404, "문제 세트가 없습니다.")
+    current = snap.to_dict()
+    allowed = editor_groups(user)
+    if allowed is not None and not set(current.get("group_ids", [])) <= allowed:
+        raise HTTPException(403, "담당하지 않는 그룹이 포함된 세트입니다.")
+    changed_assignment = any(getattr(body, key) != current.get(key) for key in ("kind", "problem_ids", "group_ids"))
+    if changed_assignment and set_has_attempts(store, set_id):
+        raise HTTPException(409, "학생 풀이가 시작된 세트는 이름만 수정할 수 있습니다.")
+    if changed_assignment:
+        fields = set_fields(body, user, store)
+    else:
+        if not body.name.strip():
+            raise HTTPException(400, "세트 이름을 입력하세요.")
+        fields = {"name": body.name.strip()}
+    ref.set({**fields, "updated_at": now()}, merge=True)
+    return record(ref.get())
 
 
 def assigned_set(set_id, user):
