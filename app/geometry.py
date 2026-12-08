@@ -55,10 +55,15 @@ class ProblemIn(BaseModel):
     solution: str = Field(min_length=1, max_length=10000)
     answer: str = Field(min_length=1, max_length=2000)
     scaffolding: str = Field(default="", max_length=5000)
-    cognitive_attribute: str = Field(default="", max_length=500)
-    misconception: str = Field(default="", max_length=2000)
-    difficulty: str = Field(default="", max_length=100)
+    cognitive_attribute_ids: list[str] = Field(default_factory=list, max_length=30)
+    misconception_ids: list[str] = Field(default_factory=list, max_length=30)
+    difficulty: Literal["easy", "medium", "difficult"]
     image_url: str = ""
+
+
+class CatalogIn(BaseModel):
+    name: str = Field(min_length=1, max_length=150)
+    description: str = Field(default="", max_length=2000)
 
 
 class SetIn(BaseModel):
@@ -92,13 +97,56 @@ def editor_groups(user):
     return None if user["role"] == "admin" else set(user.get("group_ids", []))
 
 
-def problem_fields(body: ProblemIn):
+CATALOG_COLLECTIONS = {
+    "attributes": "geometry_cognitive_attributes",
+    "misconceptions": "geometry_misconceptions",
+}
+
+
+def catalog_collection(store, kind: str):
+    if kind not in CATALOG_COLLECTIONS:
+        raise HTTPException(404, "없는 분류입니다.")
+    return store.collection(CATALOG_COLLECTIONS[kind])
+
+
+def catalog_fields(body: CatalogIn):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "이름을 입력하세요.")
+    return {"name": name, "description": body.description.strip()}
+
+
+def ensure_unique_catalog_name(collection, name: str, exclude_id: str | None = None):
+    if any(s.id != exclude_id and (s.to_dict() or {}).get("name", "").casefold() == name.casefold()
+           for s in collection.stream()):
+        raise HTTPException(409, "같은 이름이 이미 등록되어 있습니다.")
+
+
+def problem_fields(body: ProblemIn, store):
     data = body.model_dump()
     if any(not data[key].strip() for key in ("stem", "solution", "answer")):
         raise HTTPException(400, "문제 글, 풀이, 정답을 입력하세요.")
     if data["image_url"] and not re.fullmatch(r"[a-f0-9]{32}\.(png|jpg|webp)", data["image_url"]):
         raise HTTPException(400, "이미지는 먼저 업로드한 파일을 선택하세요.")
+    for key, kind in (("cognitive_attribute_ids", "attributes"), ("misconception_ids", "misconceptions")):
+        if len(set(data[key])) != len(data[key]):
+            raise HTTPException(400, "인지요소와 오개념을 중복 없이 선택하세요.")
+        collection = catalog_collection(store, kind)
+        if any(not collection.document(item_id).get().exists for item_id in data[key]):
+            raise HTTPException(400, "등록되지 않은 인지요소 또는 오개념이 있습니다.")
     return {key: value.strip() if isinstance(value, str) else value for key, value in data.items()}
+
+
+def problem_ai_context(problem, store):
+    context = dict(problem)
+    context["cognitive_attributes"] = problem.get("cognitive_attribute", "")
+    for ids_key, kind, result_key in (("cognitive_attribute_ids", "attributes", "cognitive_attributes"),
+                                       ("misconception_ids", "misconceptions", "misconception")):
+        if ids_key in problem:
+            collection = catalog_collection(store, kind)
+            context[result_key] = "; ".join((collection.document(item_id).get().to_dict() or {}).get("name", "")
+                                            for item_id in problem[ids_key])
+    return context
 
 
 @router.get("/editor")
@@ -107,6 +155,8 @@ def editor(user=Depends(require_editor)):
     allowed = editor_groups(user)
     return {
         "problems": [record(s) for s in store.collection("geometry_problems").stream()],
+        "attributes": [record(s) for s in catalog_collection(store, "attributes").stream()],
+        "misconceptions": [record(s) for s in catalog_collection(store, "misconceptions").stream()],
         "sets": [record(s) for s in store.collection("geometry_sets").stream()
                  if allowed is None or set(s.to_dict().get("group_ids", [])) & allowed],
         "groups": [record(s) for s in store.collection("groups").stream()
@@ -114,12 +164,46 @@ def editor(user=Depends(require_editor)):
     }
 
 
-@router.post("/problems")
-def create_problem(body: ProblemIn, user=Depends(require_editor)):
-    ref = db().collection("geometry_problems").document()
-    item = {**problem_fields(body), "created_by": user["id"], "created_at": now()}
+@router.post("/catalog/{kind}")
+def create_catalog_item(kind: str, body: CatalogIn, user=Depends(require_editor)):
+    collection = catalog_collection(db(), kind)
+    fields = catalog_fields(body)
+    ensure_unique_catalog_name(collection, fields["name"])
+    ref = collection.document()
+    item = {**fields, "created_by": user["id"], "created_at": now()}
     ref.set(item)
     return {"id": ref.id, **item}
+
+
+@router.put("/catalog/{kind}/{item_id}")
+def update_catalog_item(kind: str, item_id: str, body: CatalogIn, _user=Depends(require_editor)):
+    collection = catalog_collection(db(), kind)
+    ref = collection.document(item_id)
+    if not ref.get().exists:
+        raise HTTPException(404, "인지요소 또는 오개념을 찾을 수 없습니다.")
+    fields = catalog_fields(body)
+    ensure_unique_catalog_name(collection, fields["name"], item_id)
+    ref.set({**fields, "updated_at": now()}, merge=True)
+    return record(ref.get())
+
+
+@router.post("/problems")
+def create_problem(body: ProblemIn, user=Depends(require_editor)):
+    store = db()
+    ref = store.collection("geometry_problems").document()
+    item = {**problem_fields(body, store), "created_by": user["id"], "created_at": now()}
+    ref.set(item)
+    return {"id": ref.id, **item}
+
+
+@router.put("/problems/{problem_id}")
+def update_problem(problem_id: str, body: ProblemIn, _user=Depends(require_editor)):
+    store = db()
+    ref = store.collection("geometry_problems").document(problem_id)
+    if not ref.get().exists:
+        raise HTTPException(404, "기하 문제를 찾을 수 없습니다.")
+    ref.set({**problem_fields(body, store), "updated_at": now()}, merge=True)
+    return record(ref.get())
 
 
 @router.post("/problems/import")
@@ -134,9 +218,14 @@ async def import_problems(file: UploadFile = File(...), user=Depends(require_edi
         sheet = workbook.active
         rows = sheet.iter_rows(values_only=True)
         headers = [str(value or "").strip().lower().replace(" ", "_") for value in next(rows)]
-        required = set(ProblemIn.model_fields) - {"image_url"}
+        required = {"stem", "solution", "answer", "difficulty"}
         if not required.issubset(headers):
             raise ValueError("필수 열: " + ", ".join(sorted(required)))
+        store = db()
+        lookups = {}
+        for kind in ("attributes", "misconceptions"):
+            lookups[kind] = {(s.to_dict() or {}).get("name", "").casefold(): s.id
+                             for s in catalog_collection(store, kind).stream()}
         problems = []
         for row_number, row in enumerate(rows, start=2):
             if not any(value is not None and str(value).strip() for value in row):
@@ -145,8 +234,21 @@ async def import_problems(file: UploadFile = File(...), user=Depends(require_edi
                 raise ValueError("한 번에 200문제까지만 올릴 수 있습니다.")
             values = dict(zip(headers, row))
             try:
-                body = ProblemIn(**{key: str(values.get(key) or "") for key in ProblemIn.model_fields})
-                problems.append(problem_fields(body))
+                def named_ids(column, kind):
+                    names = [name.strip() for name in str(values.get(column) or "").split(";") if name.strip()]
+                    missing = [name for name in names if name.casefold() not in lookups[kind]]
+                    if missing:
+                        raise ValueError(f"미등록 {column}: {', '.join(missing)}")
+                    return [lookups[kind][name.casefold()] for name in names]
+                body = ProblemIn(
+                    stem=str(values.get("stem") or ""), solution=str(values.get("solution") or ""),
+                    answer=str(values.get("answer") or ""), scaffolding=str(values.get("scaffolding") or ""),
+                    cognitive_attribute_ids=named_ids("cognitive_attribute", "attributes"),
+                    misconception_ids=named_ids("misconception", "misconceptions"),
+                    difficulty=str(values.get("difficulty") or "").strip().lower(),
+                    image_url=str(values.get("image_url") or ""),
+                )
+                problems.append(problem_fields(body, store))
             except Exception as exc:
                 raise ValueError(f"{row_number}행을 확인하세요: {exc}") from exc
         workbook.close()
@@ -154,7 +256,6 @@ async def import_problems(file: UploadFile = File(...), user=Depends(require_edi
         raise HTTPException(400, f"Excel 파일을 읽을 수 없습니다: {exc}") from None
     if not problems:
         raise HTTPException(400, "등록할 문제가 없습니다.")
-    store = db()
     batch = store.batch()
     for fields in problems:
         ref = store.collection("geometry_problems").document()
@@ -208,6 +309,16 @@ def attempt_ref(set_id, problem_id, user_id):
     return db().collection("geometry_attempts").document(f"{set_id}_{user_id}_{problem_id}")
 
 
+def attempt_problem(ref, problem_id):
+    attempt = ref.get().to_dict() or {}
+    if attempt.get("problem_snapshot"):
+        return attempt["problem_snapshot"], False
+    snap = db().collection("geometry_problems").document(problem_id).get()
+    if not snap.exists:
+        raise HTTPException(409, "세트의 문제가 삭제되었습니다.")
+    return snap.to_dict(), True
+
+
 @router.get("/my")
 def my_sets(user=Depends(principal)):
     if user["role"] != "student":
@@ -221,11 +332,9 @@ def student_set(set_id: str, user=Depends(principal)):
     study_set = assigned_set(set_id, user)
     problems = []
     for problem_id in study_set["problem_ids"]:
-        snap = db().collection("geometry_problems").document(problem_id).get()
-        if not snap.exists:
-            raise HTTPException(409, "세트의 문제가 삭제되었습니다.")
-        item = snap.to_dict()
-        attempt = attempt_ref(set_id, problem_id, user["id"]).get().to_dict() or {}
+        ref = attempt_ref(set_id, problem_id, user["id"])
+        item, _ = attempt_problem(ref, problem_id)
+        attempt = ref.get().to_dict() or {}
         problems.append({"id": problem_id, "stem": item["stem"], "image_url": item.get("image_url", ""),
                          "answer": attempt.get("answer", ""), "answer_saved_at": attempt.get("answer_saved_at")})
     return {"id": set_id, "name": study_set["name"], "kind": study_set["kind"], "problems": problems}
@@ -242,6 +351,7 @@ def student_events(set_id: str, problem_id: str, user=Depends(principal)):
 def add_event(set_id: str, problem_id: str, body: EventIn, user=Depends(principal)):
     assigned_problem(set_id, problem_id, user)
     ref = attempt_ref(set_id, problem_id, user["id"])
+    problem, first_activity = attempt_problem(ref, problem_id)
     events = ref.collection("events")
     existing = events.document(body.id).get()
     if existing.exists:
@@ -256,7 +366,8 @@ def add_event(set_id: str, problem_id: str, body: EventIn, user=Depends(principa
     item = {**body.model_dump(exclude={"id"}), "received_at": now()}
     events.document(body.id).set(item)
     ref.set({"set_id": set_id, "problem_id": problem_id, "student_id": user["id"],
-             "group_id": user.get("group_id"), "last_activity_at": item["received_at"]}, merge=True)
+             "group_id": user.get("group_id"), "last_activity_at": item["received_at"],
+             **({"problem_snapshot": problem} if first_activity else {})}, merge=True)
     return {"id": body.id, **item}
 
 
@@ -264,10 +375,12 @@ def add_event(set_id: str, problem_id: str, body: EventIn, user=Depends(principa
 def save_answer(set_id: str, problem_id: str, body: AnswerIn, user=Depends(principal)):
     assigned_problem(set_id, problem_id, user)
     ref = attempt_ref(set_id, problem_id, user["id"])
+    problem, first_activity = attempt_problem(ref, problem_id)
     item = {"set_id": set_id, "problem_id": problem_id, "student_id": user["id"],
-            "group_id": user.get("group_id"), "answer": body.answer, "answer_saved_at": now()}
+            "group_id": user.get("group_id"), "answer": body.answer, "answer_saved_at": now(),
+            **({"problem_snapshot": problem} if first_activity else {})}
     ref.set(item, merge=True)
-    return item
+    return {key: value for key, value in item.items() if key != "problem_snapshot"}
 
 
 @router.post("/sets/{set_id}/problems/{problem_id}/help/{kind}")
@@ -277,8 +390,8 @@ def get_help(set_id: str, problem_id: str, kind: str, user=Depends(principal)):
         raise HTTPException(403, "총괄평가에는 도움받기가 없습니다.")
     if kind not in {"fixed", "hint", "box", "error"}:
         raise HTTPException(404, "없는 도움 유형입니다.")
-    problem = db().collection("geometry_problems").document(problem_id).get().to_dict() or {}
     ref = attempt_ref(set_id, problem_id, user["id"])
+    problem, first_activity = attempt_problem(ref, problem_id)
     if kind == "fixed":
         message = problem.get("scaffolding", "")
         if not message:
@@ -330,7 +443,7 @@ def get_help(set_id: str, problem_id: str, kind: str, user=Depends(principal)):
                                                            "text": entry.text, "uncertain": entry.uncertain,
                                                            "model": vision_model, "created_at": now()})
             own_answer = ref.get().to_dict() or {}
-            assessment = assess_chunks({**problem, "student_answer": own_answer.get("answer", "")},
+            assessment = assess_chunks({**problem_ai_context(problem, db()), "student_answer": own_answer.get("answer", "")},
                                        transcripts, kind, problem_image)
         except Exception:
             logger.exception("Geometry AI help failed")
@@ -350,7 +463,8 @@ def get_help(set_id: str, problem_id: str, kind: str, user=Depends(principal)):
     help_ref = ref.collection("helps").document()
     help_ref.set(item)
     ref.set({"set_id": set_id, "problem_id": problem_id, "student_id": user["id"],
-             "group_id": user.get("group_id"), "last_activity_at": item["provided_at"]}, merge=True)
+             "group_id": user.get("group_id"), "last_activity_at": item["provided_at"],
+             **({"problem_snapshot": problem} if first_activity else {})}, merge=True)
     return {"id": help_ref.id, **item}
 
 
@@ -370,6 +484,7 @@ def group_results(group_id: str, user=Depends(require_editor)):
                 snap = attempt_ref(study_set["id"], problem_id, student["id"]).get()
                 if snap.exists:
                     item = record(snap)
+                    item.pop("problem_snapshot", None)
                     item["help_count"] = sum(1 for _ in snap.reference.collection("helps").stream())
                     attempts.append(item)
     return {"students": students, "sets": sets, "attempts": attempts}
@@ -381,9 +496,12 @@ def attempt_detail(group_id: str, attempt_id: str, user=Depends(require_editor))
     snap = db().collection("geometry_attempts").document(attempt_id).get()
     if not snap.exists or snap.get("group_id") != group_id:
         raise HTTPException(404, "풀이 기록이 없습니다.")
-    return {"attempt": record(snap),
-            "problem": {key: value for key, value in
-                        (db().collection("geometry_problems").document(snap.get("problem_id")).get().to_dict() or {}).items()
+    original = snap.get("problem_snapshot") if "problem_snapshot" in (snap.to_dict() or {}) else \
+        (db().collection("geometry_problems").document(snap.get("problem_id")).get().to_dict() or {})
+    attempt = record(snap)
+    attempt.pop("problem_snapshot", None)
+    return {"attempt": attempt,
+            "problem": {key: value for key, value in original.items()
                         if key in {"stem", "image_url"}},
             "events": sorted([record(s) for s in snap.reference.collection("events").stream()],
                              key=lambda item: (item.get("received_at", ""), item["id"])),

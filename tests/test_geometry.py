@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 from openpyxl import Workbook
+from pydantic import ValidationError
 
 from app import geometry, main
 from test_peer_chat import MemoryFirestore, Transaction
@@ -20,7 +21,8 @@ class GeometryTests(unittest.TestCase):
             ("groups", "group-b"): {"name": "B"},
             ("users", "student-a"): {"role": "student", "group_id": "group-a", "display_name": "가"},
             ("geometry_problems", "p1"): {"stem": "삼각형의 넓이를 구하라", "solution": "밑변 곱하기 높이 나누기 2",
-                                           "answer": "12", "scaffolding": "높이를 찾아보세요.", "image_url": ""},
+                                           "answer": "12", "scaffolding": "높이를 찾아보세요.", "image_url": "",
+                                           "created_at": "2026-01-01", "created_by": "teacher"},
             ("geometry_sets", "s1"): {"name": "형성 1", "kind": "formative", "problem_ids": ["p1"], "group_ids": ["group-a"]},
         })
         self.store.batch = lambda: Transaction(self.store)
@@ -73,10 +75,10 @@ class GeometryTests(unittest.TestCase):
     def test_excel_import_is_validated_before_any_write(self):
         workbook = Workbook()
         sheet = workbook.active
-        headers = list(geometry.ProblemIn.model_fields)
+        headers = ["stem", "solution", "answer", "scaffolding", "cognitive_attribute", "misconception", "difficulty", "image_url"]
         sheet.append(headers)
-        sheet.append(["삼각형", "계산", "12", "힌트", "넓이", "높이 오류", "중", ""])
-        sheet.append(["", "계산", "13", "힌트", "넓이", "높이 오류", "중", ""])
+        sheet.append(["삼각형", "계산", "12", "힌트", "넓이", "높이 오류", "medium", ""])
+        sheet.append(["", "계산", "13", "힌트", "넓이", "높이 오류", "medium", ""])
         stream = io.BytesIO(); workbook.save(stream)
         upload = SimpleNamespace(filename="problems.xlsx", read=AsyncMock(return_value=stream.getvalue()))
         with self.assertRaises(HTTPException) as invalid:
@@ -84,14 +86,53 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(invalid.exception.status_code, 400)
         self.assertEqual(len(list(self.store.collection("geometry_problems").stream())), 1)
 
+        attribute = geometry.create_catalog_item("attributes", geometry.CatalogIn(name="넓이"), self.teacher)
+        misconception = geometry.create_catalog_item("misconceptions", geometry.CatalogIn(name="높이 오류"), self.teacher)
         workbook = Workbook(); sheet = workbook.active; sheet.append(headers)
-        sheet.append(["삼각형", "계산", "12", "힌트", "넓이", "높이 오류", "중", ""])
+        sheet.append(["삼각형", "계산", "12", "힌트", "넓이", "높이 오류", "medium", ""])
         stream = io.BytesIO(); workbook.save(stream)
         upload = SimpleNamespace(filename="problems.xlsx", read=AsyncMock(return_value=stream.getvalue()))
         with self.assertRaises(StopIteration) as completed:
             geometry.import_problems(upload, self.teacher).send(None)
         self.assertEqual(completed.exception.value["created"], 1)
         self.assertEqual(len(list(self.store.collection("geometry_problems").stream())), 2)
+        imported = next(item for item in self.store.collection("geometry_problems").stream() if item.id != "p1").to_dict()
+        self.assertEqual(imported["cognitive_attribute_ids"], [attribute["id"]])
+        self.assertEqual(imported["misconception_ids"], [misconception["id"]])
+
+    def test_catalog_and_existing_problem_can_be_updated(self):
+        attribute = geometry.create_catalog_item("attributes", geometry.CatalogIn(name="도형의 넓이", description="넓이 구하기"), self.teacher)
+        misconception = geometry.create_catalog_item("misconceptions", geometry.CatalogIn(name="높이 혼동"), self.teacher)
+        with self.assertRaises(HTTPException) as duplicate:
+            geometry.create_catalog_item("attributes", geometry.CatalogIn(name="도형의 넓이"), self.teacher)
+        self.assertEqual(duplicate.exception.status_code, 409)
+        geometry.update_catalog_item("attributes", attribute["id"], geometry.CatalogIn(name="삼각형 넓이"), self.teacher)
+        body = geometry.ProblemIn(stem="수정된 문제", solution="수정된 풀이", answer="24", scaffolding="높이를 구해보세요",
+                                  cognitive_attribute_ids=[attribute["id"]], misconception_ids=[misconception["id"]],
+                                  difficulty="difficult", image_url="")
+        updated = geometry.update_problem("p1", body, self.teacher)
+        self.assertEqual(updated["difficulty"], "difficult")
+        self.assertEqual(updated["cognitive_attribute_ids"], [attribute["id"]])
+        self.assertEqual(updated["created_at"], "2026-01-01")
+        context = geometry.problem_ai_context(updated, self.store)
+        self.assertEqual(context["cognitive_attributes"], "삼각형 넓이")
+        self.assertEqual(context["misconception"], "높이 혼동")
+        with self.assertRaises(ValidationError):
+            geometry.ProblemIn(stem="문제", solution="풀이", answer="1", difficulty="hard")
+        with self.assertRaises(HTTPException) as missing:
+            geometry.update_problem("missing", body, self.teacher)
+        self.assertEqual(missing.exception.status_code, 404)
+
+    def test_started_attempt_keeps_problem_layout_after_edit(self):
+        saved = geometry.save_answer("s1", "p1", geometry.AnswerIn(answer=""), self.student)
+        self.assertNotIn("problem_snapshot", saved)
+        body = geometry.ProblemIn(stem="새로운 문제 글", solution="새 풀이", answer="13",
+                                  scaffolding="새 도움", difficulty="easy")
+        geometry.update_problem("p1", body, self.teacher)
+        self.assertEqual(geometry.student_set("s1", self.student)["problems"][0]["stem"], "삼각형의 넓이를 구하라")
+        self.assertEqual(geometry.get_help("s1", "p1", "fixed", self.student)["message"], "높이를 찾아보세요.")
+        detail = geometry.attempt_detail("group-a", "s1_student-a_p1", self.teacher)
+        self.assertEqual(detail["problem"]["stem"], "삼각형의 넓이를 구하라")
 
 
 if __name__ == "__main__":

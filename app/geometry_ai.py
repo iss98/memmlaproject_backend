@@ -155,7 +155,8 @@ def assess_chunks(problem, transcripts, kind, problem_image=None, client=None):
     client = client or OpenAI(timeout=90)
     model = os.getenv("GEOMETRY_REASONING_MODEL", "gpt-6.2-astra")
     input_text = {"stem": problem.get("stem", ""), "solution": problem.get("solution", ""),
-                  "answer": problem.get("answer", ""), "misconception": problem.get("misconception", ""),
+                  "answer": problem.get("answer", ""), "cognitive_attributes": problem.get("cognitive_attributes", ""),
+                  "misconception": problem.get("misconception", ""),
                   "student_answer": problem.get("student_answer", ""), "requested_help": kind,
                   "handwriting_in_time_order": [item.model_dump() for item in transcripts]}
     import json
