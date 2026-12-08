@@ -85,6 +85,9 @@ class EventIn(BaseModel):
     area: Literal["worksheet"] = "worksheet"
     points: list[PointIn] = Field(default_factory=list, max_length=1000)
     stroke_id: str | None = None
+    brush: Literal["pen", "highlighter"] = "pen"
+    color: str = Field(default="#173f5c", pattern=r"^#[0-9a-fA-F]{6}$")
+    stroke_width: float = Field(default=2.5, ge=1, le=48)
     started_at: str = Field(max_length=40)
     ended_at: str = Field(max_length=40)
 

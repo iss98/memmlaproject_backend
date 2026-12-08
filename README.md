@@ -2,7 +2,7 @@
 
 Python/FastAPI 백엔드입니다. Firebase Authentication 토큰을 검증하고 Firestore에서 계정, 그룹, 모델링 문제·세트·소그룹, 대화 및 진행 상황을 관리합니다. 모델링 데이터는 `modeling_problems`, `modeling_sets`, `modeling_subgroups` 컬렉션에 분리해 저장합니다. 단계별 선호도, 입력 상태, 개인 대화의 대기 종료 시각도 저장합니다. 문제 사진은 Google Cloud Storage에 저장합니다. 프런트엔드는 별도 저장소로 관리합니다.
 
-기하 문제는 `geometry_problems`, `geometry_sets`, `geometry_attempts`에 저장합니다. 획·지우기 이벤트와 제공된 도움은 각 학생 풀이 문서의 `events`, `helps` 하위 컬렉션에 기록합니다. 문제 등록, Excel `.xlsx` 일괄 등록(한 번에 최대 200개), 그룹별 세트 배정, 학생 풀이와 교사 조회 API는 `/geometry` 아래에 있습니다. 학생에게는 교사용 풀이·정답 원문이 노출되지 않습니다.
+기하 문제는 `geometry_problems`, `geometry_sets`, `geometry_attempts`에 저장합니다. 획별 도구·색·굵기와 지우기 이벤트, 제공된 도움은 각 학생 풀이 문서의 `events`, `helps` 하위 컬렉션에 기록합니다. 형광펜 획은 기록과 재생에는 포함하지만 손글씨 AI 전사 청크에서는 제외합니다. 문제 등록, Excel `.xlsx` 일괄 등록(한 번에 최대 200개), 그룹별 세트 배정, 학생 풀이와 교사 조회 API는 `/geometry` 아래에 있습니다. 학생에게는 교사용 풀이·정답 원문이 노출되지 않습니다.
 
 문제 수정 API와 인지요소·오개념 목록의 등록·수정 API도 `/geometry` 아래에 있습니다. 목록은 `geometry_cognitive_attributes`, `geometry_misconceptions` 컬렉션에 저장하고 문제에는 목록 ID를 연결합니다. 난이도는 `easy`, `medium`, `difficult`만 허용합니다. Excel 등록에서는 미리 등록한 인지요소·오개념 이름을 `;`로 구분해 입력합니다.
 

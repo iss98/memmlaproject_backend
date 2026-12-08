@@ -64,7 +64,7 @@ def _millis(value):
 def chunk_strokes(events, idle_ms=IDLE_MS, box_gap=BOX_GAP):
     """Group surviving strokes when both an idle gap and a spatial jump occur."""
     erased = {event.get("stroke_id") for event in events if event.get("type") == "erase"}
-    strokes = [event for event in events if event.get("type") == "stroke" and event["id"] not in erased
+    strokes = [event for event in events if event.get("type") == "stroke" and event.get("brush", "pen") != "highlighter" and event["id"] not in erased
                and event.get("points")]
     strokes.sort(key=lambda event: (_millis(event.get("started_at")), event["id"]))
     chunks = []

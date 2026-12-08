@@ -8,6 +8,7 @@ from openpyxl import Workbook
 from pydantic import ValidationError
 
 from app import geometry, main
+from app.geometry_ai import chunk_strokes
 from test_peer_chat import MemoryFirestore, Transaction
 
 
@@ -62,6 +63,24 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual([event["type"] for event in detail["events"]], ["stroke", "erase"])
         self.assertEqual(len(detail["helps"]), 1)
         self.assertEqual(detail["problem"]["stem"], "삼각형의 넓이를 구하라")
+
+    def test_ink_style_is_saved_for_replay_and_highlighter_is_not_transcribed(self):
+        point = geometry.PointIn(x=.25, y=.4, t=123)
+        pen = geometry.EventIn(id="11111111-1111-4111-8111-111111111111", type="stroke", points=[point],
+                               brush="pen", color="#123456", stroke_width=5,
+                               started_at="2026-12-08T01:00:00Z", ended_at="2026-12-08T01:00:01Z")
+        highlighter = geometry.EventIn(id="22222222-2222-4222-8222-222222222222", type="stroke", points=[point],
+                                       brush="highlighter", color="#ffcc00", stroke_width=22,
+                                       started_at="2026-12-08T01:00:02Z", ended_at="2026-12-08T01:00:03Z")
+        geometry.add_event("s1", "p1", pen, self.student)
+        geometry.add_event("s1", "p1", highlighter, self.student)
+        detail = geometry.attempt_detail("group-a", "s1_student-a_p1", self.teacher)
+        self.assertEqual(detail["events"][1]["color"], "#ffcc00")
+        self.assertEqual(detail["events"][1]["stroke_width"], 22)
+        self.assertEqual([chunk["id"] for chunk in chunk_strokes(detail["events"])], [pen.id])
+        with self.assertRaises(ValidationError):
+            geometry.EventIn(id=pen.id, type="stroke", points=[point], color="red",
+                             started_at=pen.started_at, ended_at=pen.ended_at)
 
     def test_summative_disallows_help_and_teacher_cannot_assign_other_group(self):
         self.store.documents[("geometry_sets", "s1")]["kind"] = "summative"
