@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import io
+import random
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -63,6 +67,12 @@ def principal(authorization: str = Header(default="")):
 def require_admin(user=Depends(principal)):
     if user["role"] != "admin":
         raise HTTPException(403, "관리자만 사용할 수 있습니다.")
+    return user
+
+
+def require_editor(user=Depends(principal)):
+    if user["role"] not in {"admin", "teacher"}:
+        raise HTTPException(403, "교사와 관리자만 사용할 수 있습니다.")
     return user
 
 
@@ -129,6 +139,41 @@ class MessageIn(BaseModel):
 
 class ReadyIn(BaseModel):
     stage: int = Field(ge=0, le=19)
+
+
+class PreferenceIn(BaseModel):
+    stage: int = Field(ge=0, le=19)
+    choice: str
+
+
+class TypingIn(BaseModel):
+    stage: int = Field(ge=0, le=19)
+    active: bool
+
+
+class ExportIn(BaseModel):
+    subgroup_ids: list[str] = Field(min_length=1)
+    problem_numbers: list[int] = Field(min_length=1)
+
+
+class AffectiveFactorIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    questions: list[str] = Field(min_length=1, max_length=100)
+
+
+class AffectivePageIn(BaseModel):
+    factor_ids: list[str] = Field(min_length=1, max_length=30)
+
+
+class AffectiveSurveyIn(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
+    pages: list[AffectivePageIn] = Field(min_length=1, max_length=20)
+    likert_labels: list[str] = Field(min_length=2, max_length=10)
+    group_ids: list[str] = Field(min_length=1, max_length=100)
+
+
+class AffectiveAnswersIn(BaseModel):
+    answers: dict[str, int]
 
 
 class LoginIn(BaseModel):
@@ -251,7 +296,12 @@ def group_results(group_id: str, user=Depends(principal)):
     if not group.exists:
         raise HTTPException(404, "그룹이 없습니다.")
     students = [record(s) for s in db().collection("users").where("group_id", "==", group_id).stream()]
-    subgroups = [record(s) for s in db().collection("modeling_subgroups").where("group_id", "==", group_id).stream()]
+    subgroups = []
+    for snap in db().collection("modeling_subgroups").where("group_id", "==", group_id).stream():
+        item = record(snap)
+        if item.get("ready_until"):
+            item.update(resolve_delayed(snap.reference))
+        subgroups.append(item)
     return {"group": record(group), "students": students, "subgroups": subgroups}
 
 
@@ -264,6 +314,16 @@ def roster(_user=Depends(require_admin)):
         "modeling_problems": [record(s) for s in store.collection("modeling_problems").stream()],
         "modeling_sets": [record(s) for s in store.collection("modeling_sets").stream()],
         "subgroups": [record(s) for s in store.collection("modeling_subgroups").stream()],
+    }
+
+
+@app.get("/modeling/editor")
+def modeling_editor(_user=Depends(require_editor)):
+    store = db()
+    return {
+        "groups": [], "users": [], "subgroups": [],
+        "modeling_problems": [record(s) for s in store.collection("modeling_problems").stream()],
+        "modeling_sets": [record(s) for s in store.collection("modeling_sets").stream()],
     }
 
 
@@ -303,7 +363,7 @@ def create_user(body: UserIn, _user=Depends(require_admin)):
 
 
 @app.get("/admin/modeling/catalog")
-def modeling_catalog(_user=Depends(require_admin)):
+def modeling_catalog(_user=Depends(require_editor)):
     return public_catalog()
 
 
@@ -318,7 +378,7 @@ def modeling_problem_fields(body: ModelingProblemIn):
 
 
 @app.post("/admin/modeling/problems")
-def create_modeling_problem(body: ModelingProblemIn, _user=Depends(require_admin)):
+def create_modeling_problem(body: ModelingProblemIn, _user=Depends(require_editor)):
     ref = db().collection("modeling_problems").document()
     item = {**modeling_problem_fields(body), "created_at": now()}
     ref.set(item)
@@ -326,7 +386,7 @@ def create_modeling_problem(body: ModelingProblemIn, _user=Depends(require_admin
 
 
 @app.put("/admin/modeling/problems/{problem_id}")
-def update_modeling_problem(problem_id: str, body: ModelingProblemIn, _user=Depends(require_admin)):
+def update_modeling_problem(problem_id: str, body: ModelingProblemIn, _user=Depends(require_editor)):
     ref = db().collection("modeling_problems").document(problem_id)
     if not ref.get().exists:
         raise HTTPException(404, "모델링 문제가 없습니다.")
@@ -342,7 +402,7 @@ def validate_modeling_problem_ids(store, problem_ids: list[str]):
 
 
 @app.post("/admin/modeling/sets")
-def create_modeling_set(body: ModelingSetIn, _user=Depends(require_admin)):
+def create_modeling_set(body: ModelingSetIn, _user=Depends(require_editor)):
     store = db()
     validate_modeling_problem_ids(store, body.problem_ids)
     ref = store.collection("modeling_sets").document()
@@ -352,7 +412,7 @@ def create_modeling_set(body: ModelingSetIn, _user=Depends(require_admin)):
 
 
 @app.put("/admin/modeling/sets/{set_id}")
-def update_modeling_set(set_id: str, body: ModelingSetIn, _user=Depends(require_admin)):
+def update_modeling_set(set_id: str, body: ModelingSetIn, _user=Depends(require_editor)):
     store = db()
     ref = store.collection("modeling_sets").document(set_id)
     if not ref.get().exists:
@@ -363,7 +423,7 @@ def update_modeling_set(set_id: str, body: ModelingSetIn, _user=Depends(require_
 
 
 @app.post("/admin/uploads")
-async def upload_image(file: UploadFile = File(...), _user=Depends(require_admin)):
+async def upload_image(file: UploadFile = File(...), _user=Depends(require_editor)):
     if file.content_type not in {"image/png", "image/jpeg", "image/webp"}:
         raise HTTPException(400, "PNG, JPG, WebP 이미지만 올릴 수 있습니다.")
     data = await file.read(8 * 1024 * 1024 + 1)
@@ -407,11 +467,9 @@ def create_subgroup(body: SubgroupIn, _user=Depends(require_admin)):
         snap = store.collection("users").document(uid).get()
         if not snap.exists or snap.get("role") != "student" or snap.get("group_id") != body.group_id:
             raise HTTPException(400, "같은 그룹의 학생 3명을 선택하세요.")
-        existing = store.collection("modeling_subgroups").where("student_ids", "array_contains", uid).limit(1).stream()
-        if any(existing):
-            raise HTTPException(400, "이미 소그룹에 배정된 학생이 있습니다.")
     ref = store.collection("modeling_subgroups").document()
-    item = {"name": body.name.strip(), "group_id": body.group_id, "set_id": body.set_id,
+    item = {"name": body.name.strip(), "experiment_code": uuid.uuid4().hex[:8].upper(),
+            "group_id": body.group_id, "set_id": body.set_id,
             "student_ids": body.student_ids, "positions": {uid: 0 for uid in body.student_ids},
             "ready": {uid: False for uid in body.student_ids}, "created_at": now()}
     ref.set(item)
@@ -428,6 +486,8 @@ def get_subgroup(subgroup_id: str, user):
             raise HTTPException(403, "이 소그룹에 참여할 수 없습니다.")
     else:
         can_read_group(user, item["group_id"])
+    if item.get("ready_until"):
+        item.update(resolve_delayed(snap.reference))
     return item
 
 
@@ -435,12 +495,67 @@ def get_subgroup(subgroup_id: str, user):
 def my_modeling(user=Depends(principal)):
     if user["role"] != "student":
         raise HTTPException(403, "학생만 참여할 수 있습니다.")
-    matches = [record(s) for s in db().collection("modeling_subgroups").where("student_ids", "array_contains", user["id"]).stream()]
-    return matches[0] if matches else None
+    matches = [get_subgroup(s.id, user) for s in db().collection("modeling_subgroups").where("student_ids", "array_contains", user["id"]).stream()]
+    return sorted(matches, key=lambda item: (item.get("created_at", ""), item["id"]))
 
 
 def chat_id(stage: int, user_id: str):
     return f"{stage}_{'group' if stage < 5 or stage >= 15 else user_id}"
+
+
+ALIAS_NAMES = ("철수", "영희", "민수")
+
+
+def aliases(subgroup: dict, stage: int, viewer_id: str):
+    members = subgroup["student_ids"]
+    offset = int(hashlib.sha256(subgroup["id"].encode()).hexdigest(), 16) % 3
+    names = {uid: ALIAS_NAMES[(index + offset + stage // 5) % 3]
+             for index, uid in enumerate(members)}
+    if stage < 5 or stage >= 15:
+        return names
+    own_index = ALIAS_NAMES.index(names[viewer_id])
+    return {viewer_id: names[viewer_id],
+            "peer_realistic": ALIAS_NAMES[(own_index + 1) % 3],
+            "peer_mathematical": ALIAS_NAMES[(own_index + 2) % 3]}
+
+
+def public_message(subgroup: dict, stage: int, message: dict, viewer_id: str, student_view=False):
+    names = aliases(subgroup, stage, viewer_id)
+    result = {**message, "sender_name": names.get(message.get("sender_id"), "참여자")}
+    if student_view:
+        result = {key: value for key, value in result.items() if key not in {"peer_role", "kind", "sender_id"}}
+        result["is_mine"] = message.get("sender_id") == viewer_id
+    return result
+
+
+def resolve_delayed(subgroup_ref):
+    @cloud_firestore.transactional
+    def resolve(tx):
+        snap = subgroup_ref.get(transaction=tx)
+        item = snap.to_dict() or {}
+        positions = dict(item.get("positions", {}))
+        ready = dict(item.get("ready", {}))
+        deadlines = dict(item.get("ready_until", {}))
+        current = time.time()
+        changed = False
+        for uid in item.get("student_ids", []):
+            stage = positions.get(uid, 20)
+            if 5 <= stage < 14 and ready.get(uid) and deadlines.get(uid, current + 1) <= current:
+                positions[uid], ready[uid] = stage + 1, False
+                deadlines.pop(uid, None)
+                changed = True
+        if all(positions.get(uid) == 14 and ready.get(uid) and deadlines.get(uid, current + 1) <= current
+               for uid in item.get("student_ids", [])) and item.get("student_ids"):
+            for uid in item["student_ids"]:
+                positions[uid], ready[uid] = 15, False
+                deadlines.pop(uid, None)
+            changed = True
+        if changed:
+            tx.update(subgroup_ref, {"positions": positions, "ready": ready,
+                                     "ready_until": deadlines, "updated_at": now()})
+            item.update(positions=positions, ready=ready, ready_until=deadlines)
+        return item
+    return resolve(db().transaction())
 
 
 @app.get("/modeling/{subgroup_id}/state")
@@ -464,10 +579,22 @@ def modeling_state(subgroup_id: str, user=Depends(principal)):
     messages = []
     if stage is not None and stage < 20:
         ref = store.collection("modeling_subgroups").document(subgroup_id).collection("chats").document(chat_id(stage, user["id"]))
-        messages = sorted([record(s) for s in ref.collection("messages").stream()], key=lambda m: m["created_at"])
+        messages = sorted([public_message(subgroup, stage, record(s), user["id"], student_view=True)
+                           for s in ref.collection("messages").stream()], key=lambda m: m["created_at"])
+        chat_data = ref.get().to_dict() or {}
+        typing = [aliases(subgroup, stage, user["id"]).get(uid, "참여자")
+                  for uid, expires in chat_data.get("typing", {}).items()
+                  if uid != user["id"] and expires > time.time()]
+        selected = (ref.collection("preferences").document(user["id"]).get().to_dict() or {}).get("choice")
+        preference = aliases(subgroup, stage, user["id"]).get(selected) if selected else None
+    else:
+        typing, preference = [], None
     return {"subgroup": subgroup, "study_set": study_set, "stage": stage,
             "ready": subgroup["ready"].get(user["id"], False) if stage is not None else False,
-            "messages": messages}
+            "messages": messages, "typing": typing, "preference": preference,
+            "candidates": {name: name for name in aliases(subgroup, stage, user["id"]).values()}
+                          if stage is not None and stage < 20 else {},
+            "own_candidate": aliases(subgroup, stage, user["id"]).get(user["id"]) if stage is not None and stage < 20 else None}
 
 
 @app.get("/modeling/{subgroup_id}/logs")
@@ -477,10 +604,111 @@ def modeling_logs(subgroup_id: str, user=Depends(principal)):
     subgroup = get_subgroup(subgroup_id, user)
     logs = []
     for chat in db().collection("modeling_subgroups").document(subgroup_id).collection("chats").stream():
-        messages = sorted([record(s) for s in chat.reference.collection("messages").stream()], key=lambda m: m["created_at"])
-        if messages:
-            logs.append({"chat_id": chat.id, "messages": messages})
-    return {"subgroup": subgroup, "logs": sorted(logs, key=lambda log: (int(log["chat_id"].split("_")[0]), log["chat_id"]))}
+        stage = int(chat.id.split("_")[0])
+        audience = chat.id.split("_", 1)[1]
+        viewer = audience if audience != "group" else subgroup["student_ids"][0]
+        messages = sorted([public_message(subgroup, stage, record(s), viewer)
+                           for s in chat.reference.collection("messages").stream()], key=lambda m: m["created_at"])
+        preferences = [record(s) for s in chat.reference.collection("preferences").stream()]
+        if messages or preferences:
+            logs.append({"chat_id": chat.id, "stage": stage, "audience": audience,
+                         "messages": messages, "preferences": preferences})
+    students = {}
+    for uid in subgroup["student_ids"]:
+        snap = db().collection("users").document(uid).get()
+        students[uid] = snap.get("display_name") if snap.exists else uid
+    return {"subgroup": subgroup, "students": students,
+            "logs": sorted(logs, key=lambda log: (int(log["chat_id"].split("_")[0]), log["chat_id"]))}
+
+
+@app.post("/modeling/export")
+def export_modeling(body: ExportIn, user=Depends(principal)):
+    if user["role"] == "student":
+        raise HTTPException(403, "교사와 관리자만 다운로드할 수 있습니다.")
+    if len(body.subgroup_ids) > 40 or len(body.problem_numbers) > 4 or len(set(body.subgroup_ids)) != len(body.subgroup_ids):
+        raise HTTPException(400, "선택한 소그룹과 문제를 확인하세요.")
+    if any(number not in {1, 2, 3, 4} for number in body.problem_numbers):
+        raise HTTPException(400, "문제 번호를 확인하세요.")
+    from openpyxl import Workbook
+
+    def safe(value):
+        value = str(value or "")
+        return "'" + value if value.startswith(("=", "+", "-", "@")) else value
+
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    for subgroup_id in body.subgroup_ids:
+        subgroup = get_subgroup(subgroup_id, user)
+        logs = modeling_logs(subgroup_id, user)["logs"]
+        for number in sorted(set(body.problem_numbers)):
+            sheet = workbook.create_sheet(f"{subgroup['experiment_code'] if subgroup.get('experiment_code') else subgroup_id[:8]}_{number}번")
+            sheet.append(["종류", "실험 코드", "소그룹", "문제", "단계", "대화 대상", "순서",
+                          "가상 이름", "화자 ID", "내용 / 선호 대상", "입력 시각"])
+            for log in logs:
+                if log["stage"] // 5 + 1 != number:
+                    continue
+                audience = log["audience"]
+                for turn, message in enumerate(log["messages"], 1):
+                    sheet.append(["대화", subgroup.get("experiment_code", subgroup_id[:8]), safe(subgroup["name"]),
+                                  number, log["stage"] % 5 + 1, audience, turn, safe(message["sender_name"]),
+                                  safe(message.get("sender_id")), safe(message["text"]), message.get("created_at", "")])
+                for preference in log["preferences"]:
+                    sheet.append(["선호도", subgroup.get("experiment_code", subgroup_id[:8]), safe(subgroup["name"]),
+                                  number, log["stage"] % 5 + 1, audience, "", safe(preference.get("alias")),
+                                  safe(preference.get("student_id")), safe(preference.get("choice")),
+                                  preference.get("created_at", "")])
+            sheet.freeze_panes = "A2"
+            sheet.auto_filter.ref = sheet.dimensions
+    output = io.BytesIO()
+    workbook.save(output)
+    return Response(output.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": 'attachment; filename="modeling-results.xlsx"'})
+
+
+@app.get("/modeling/{subgroup_id}/history")
+def modeling_history(subgroup_id: str, user=Depends(principal)):
+    if user["role"] != "student":
+        raise HTTPException(403, "학생만 볼 수 있습니다.")
+    subgroup = get_subgroup(subgroup_id, user)
+    stage = subgroup["positions"][user["id"]]
+    first = (min(stage, 19) // 5) * 5
+    chats = db().collection("modeling_subgroups").document(subgroup_id).collection("chats")
+    history = []
+    for prior in range(first, min(stage, 20)):
+        messages = sorted([public_message(subgroup, prior, record(s), user["id"], student_view=True)
+                           for s in chats.document(chat_id(prior, user["id"])).collection("messages").stream()],
+                          key=lambda m: m["created_at"])
+        history.append({"stage": prior, "messages": messages})
+    return history
+
+
+@app.post("/modeling/{subgroup_id}/preference")
+def save_preference(subgroup_id: str, body: PreferenceIn, user=Depends(principal)):
+    if user["role"] != "student":
+        raise HTTPException(403, "학생만 선택할 수 있습니다.")
+    subgroup = get_subgroup(subgroup_id, user)
+    check_chat_stage(subgroup, user["id"], body.stage)
+    choices = aliases(subgroup, body.stage, user["id"])
+    selected = next((key for key, name in choices.items() if name == body.choice), None)
+    if selected is None:
+        raise HTTPException(400, "대화 참여자 중 한 명을 선택하세요.")
+    chat_ref = db().collection("modeling_subgroups").document(subgroup_id).collection("chats").document(chat_id(body.stage, user["id"]))
+    chat_ref.set({"stage": body.stage, "audience": user["id"] if 5 <= body.stage < 15 else "group"}, merge=True)
+    chat_ref.collection("preferences").document(user["id"]).set(
+        {"stage": body.stage, "choice": selected, "alias": choices[selected],
+         "student_id": user["id"], "created_at": now()})
+    return {"ok": True}
+
+
+@app.post("/modeling/{subgroup_id}/typing")
+def set_typing(subgroup_id: str, body: TypingIn, user=Depends(principal)):
+    if user["role"] != "student":
+        raise HTTPException(403, "학생만 입력 상태를 보낼 수 있습니다.")
+    subgroup = get_subgroup(subgroup_id, user)
+    check_chat_stage(subgroup, user["id"], body.stage)
+    chat_ref = db().collection("modeling_subgroups").document(subgroup_id).collection("chats").document(chat_id(body.stage, user["id"]))
+    chat_ref.set({"typing": {user["id"]: time.time() + 6 if body.active else 0}}, merge=True)
+    return {"ok": True}
 
 
 PEER_HISTORY_LIMIT = 12
@@ -551,12 +779,15 @@ def send_message(subgroup_id: str, body: MessageIn, user=Depends(principal)):
         problem = selected_modeling_problem(store, subgroup["set_id"], body.stage)
         conversation = peer_history(subgroup_ref, body.stage, uid)
         conversation.append({"phase": phase_index, "speaker": "student", "text": text})
+        chat_ref.set({"typing": {"peer": time.time() + 25}}, merge=True)
         try:
             reply = generate_peer_reply(problem=problem, phase_index=phase_index, conversation=conversation)
         except PeerUnavailable:
             raise HTTPException(503, "AI 동료가 아직 설정되지 않았습니다. 관리자에게 문의하세요.") from None
         except PeerGenerationError:
             raise HTTPException(502, "AI 동료의 응답을 받지 못했습니다. 잠시 후 다시 보내 주세요.") from None
+        finally:
+            chat_ref.set({"typing": {"peer": 0}}, merge=True)
 
     @cloud_firestore.transactional
     def write_message(tx):
@@ -587,12 +818,24 @@ def ready(subgroup_id: str, body: ReadyIn, user=Depends(principal)):
     subgroup = get_subgroup(subgroup_id, user)
     uid = user["id"]
     ref = db().collection("modeling_subgroups").document(subgroup_id)
+    chat_ref = ref.collection("chats").document(chat_id(body.stage, uid))
+    if not chat_ref.collection("preferences").document(uid).get().exists:
+        raise HTTPException(400, "이번 단계에서 도움이 된 참여자를 선택하세요.")
     transaction = db().transaction()
 
     @cloud_firestore.transactional
     def mark_ready(tx):
         snap = ref.get(transaction=tx)
         item = snap.to_dict()
+        if 5 <= body.stage < 15:
+            if item["positions"].get(uid) != body.stage or item["ready"].get(uid):
+                raise HTTPException(409, "이미 다음 단계로 이동했습니다. 새로고침하세요.")
+            flags = dict(item["ready"])
+            flags[uid] = True
+            deadlines = dict(item.get("ready_until", {}))
+            deadlines[uid] = time.time() + random.uniform(15, 20)
+            tx.update(ref, {"ready": flags, "ready_until": deadlines, "updated_at": now()})
+            return {"advanced": False, "stage": body.stage}
         try:
             positions, flags, advanced = advance_progress(item, uid, body.stage)
         except ValueError:
@@ -601,3 +844,246 @@ def ready(subgroup_id: str, body: ReadyIn, user=Depends(principal)):
         return {"advanced": advanced, "stage": positions[uid]}
 
     return mark_ready(transaction)
+
+
+def affective_factor_fields(body: AffectiveFactorIn):
+    name = body.name.strip()
+    questions = [question.strip() for question in body.questions]
+    if not name or any(not question or len(question) > 1000 for question in questions):
+        raise HTTPException(400, "factor 이름과 모든 문항을 입력하세요.")
+    return {"name": name, "questions": questions}
+
+
+def affective_survey_for_editor(survey_id: str, user: dict):
+    snap = db().collection("affective_surveys").document(survey_id).get()
+    if not snap.exists:
+        raise HTTPException(404, "설문이 없습니다.")
+    survey = record(snap)
+    allowed = readable_groups(user)
+    if user["role"] == "student" or (allowed is not None
+            and survey.get("created_by") != user["id"]
+            and not set(survey.get("group_ids", [])).intersection(allowed)):
+        raise HTTPException(403, "이 설문을 볼 권한이 없습니다.")
+    return survey
+
+
+def affective_assigned(survey: dict, user: dict):
+    if survey.get("assignment_mode") == "groups":
+        return user.get("group_id") in survey.get("group_ids", [])
+    return user["id"] in survey.get("student_ids", [])
+
+
+def affective_question_order(survey: dict, survey_id: str, uid: str, page_index: int):
+    keys = [f"{factor['id']}:{index}"
+            for factor in survey["pages"][page_index]["factors"]
+            for index in range(len(factor["questions"]))]
+    original = keys[:]
+    seed = int(hashlib.sha256(f"{survey_id}:{uid}:{page_index}".encode()).hexdigest(), 16)
+    random.Random(seed).shuffle(keys)
+    if len(keys) > 1 and keys == original:
+        keys = keys[1:] + keys[:1]
+    return keys
+
+
+@app.get("/affective/editor")
+def affective_editor(user=Depends(require_editor)):
+    store = db()
+    allowed = readable_groups(user)
+    groups = [record(s) for s in store.collection("groups").stream()
+              if allowed is None or s.id in allowed]
+    students = [record(s) for s in store.collection("users").stream()
+                if s.get("role") == "student" and (allowed is None or s.get("group_id") in allowed)]
+    surveys = [record(s) for s in store.collection("affective_surveys").stream()]
+    if allowed is not None:
+        surveys = [survey for survey in surveys if survey.get("created_by") == user["id"]
+                   or set(survey.get("group_ids", [])).intersection(allowed)]
+        surveys = [{**survey, "group_ids": [group_id for group_id in survey.get("group_ids", [])
+                                            if group_id in allowed]} for survey in surveys]
+    visible_students = {student["id"] for student in students}
+    surveys = [{**survey, "student_ids": [student["id"] for student in students
+                if student["group_id"] in survey.get("group_ids", [])]
+                if survey.get("assignment_mode") == "groups"
+                else [uid for uid in survey.get("student_ids", []) if uid in visible_students]}
+               for survey in surveys]
+    return {
+        "factors": sorted([{**record(s), "can_edit": user["role"] == "admin" or s.get("created_by") == user["id"]}
+                           for s in store.collection("affective_factors").stream()],
+                          key=lambda item: item["name"]),
+        "surveys": sorted(surveys, key=lambda item: item["title"]),
+        "groups": sorted(groups, key=lambda item: item["name"]),
+        "students": sorted(students, key=lambda item: item["display_name"]),
+    }
+
+
+@app.post("/affective/factors")
+def create_affective_factor(body: AffectiveFactorIn, user=Depends(require_editor)):
+    ref = db().collection("affective_factors").document()
+    item = {**affective_factor_fields(body), "created_by": user["id"], "created_at": now()}
+    ref.set(item)
+    return {"id": ref.id, **item}
+
+
+@app.put("/affective/factors/{factor_id}")
+def update_affective_factor(factor_id: str, body: AffectiveFactorIn, user=Depends(require_editor)):
+    ref = db().collection("affective_factors").document(factor_id)
+    snap = ref.get()
+    if not snap.exists:
+        raise HTTPException(404, "factor가 없습니다.")
+    if user["role"] != "admin" and snap.get("created_by") != user["id"]:
+        raise HTTPException(403, "자신이 만든 factor만 수정할 수 있습니다.")
+    ref.update({**affective_factor_fields(body), "updated_at": now()})
+    return record(ref.get())
+
+
+@app.post("/affective/surveys")
+def create_affective_survey(body: AffectiveSurveyIn, user=Depends(require_editor)):
+    title = body.title.strip()
+    labels = [label.strip() for label in body.likert_labels]
+    if not title or any(not label or len(label) > 100 for label in labels):
+        raise HTTPException(400, "설문 이름과 척도 문구를 모두 입력하세요.")
+    group_ids = list(dict.fromkeys(body.group_ids))
+    if len(group_ids) != len(body.group_ids):
+        raise HTTPException(400, "그룹이 중복 선택되었습니다.")
+    store = db()
+    allowed = readable_groups(user)
+    for group_id in group_ids:
+        snap = store.collection("groups").document(group_id).get()
+        if not snap.exists:
+            raise HTTPException(400, "선택한 그룹이 없습니다.")
+        if allowed is not None and group_id not in allowed:
+            raise HTTPException(403, "담당 그룹만 배정할 수 있습니다.")
+    used_factors = set()
+    pages = []
+    question_count = 0
+    for page in body.pages:
+        if len(set(page.factor_ids)) != len(page.factor_ids):
+            raise HTTPException(400, "한 페이지에 같은 factor를 두 번 넣을 수 없습니다.")
+        factors = []
+        for factor_id in page.factor_ids:
+            if factor_id in used_factors:
+                raise HTTPException(400, "한 설문에서 같은 factor를 두 번 사용할 수 없습니다.")
+            snap = store.collection("affective_factors").document(factor_id).get()
+            if not snap.exists:
+                raise HTTPException(400, "선택한 factor가 없습니다.")
+            factor = snap.to_dict() or {}
+            factors.append({"id": factor_id, "name": factor["name"], "questions": factor["questions"]})
+            question_count += len(factor["questions"])
+            if question_count > 300:
+                raise HTTPException(400, "한 설문의 문항은 최대 300개입니다.")
+            used_factors.add(factor_id)
+        pages.append({"factors": factors})
+    ref = store.collection("affective_surveys").document()
+    item = {"title": title, "pages": pages, "likert_labels": labels,
+            "assignment_mode": "groups", "group_ids": sorted(group_ids),
+            "created_by": user["id"], "created_at": now()}
+    ref.set(item)
+    return {"id": ref.id, **item}
+
+
+@app.get("/affective/my")
+def my_affective_surveys(user=Depends(principal)):
+    if user["role"] != "student":
+        raise HTTPException(403, "학생만 참여할 수 있습니다.")
+    store = db()
+    candidates = {}
+    if user.get("group_id"):
+        for snap in store.collection("affective_surveys").where("group_ids", "array_contains", user["group_id"]).stream():
+            candidates[snap.id] = snap
+    for snap in store.collection("affective_surveys").where("student_ids", "array_contains", user["id"]).stream():
+        candidates[snap.id] = snap
+    surveys = []
+    for snap in candidates.values():
+        survey = record(snap)
+        if not affective_assigned(survey, user):
+            continue
+        response = store.collection("affective_responses").document(f"{snap.id}_{user['id']}").get().to_dict() or {}
+        surveys.append({"id": snap.id, "title": survey["title"], "page_count": len(survey["pages"]),
+                        "page_index": response.get("page_index", 0),
+                        "submitted_at": response.get("submitted_at"), "created_at": survey["created_at"]})
+    return sorted(surveys, key=lambda survey: (survey["created_at"], survey["title"]), reverse=True)
+
+
+@app.get("/affective/surveys/{survey_id}")
+def student_affective_survey(survey_id: str, user=Depends(principal)):
+    if user["role"] != "student":
+        raise HTTPException(403, "학생만 참여할 수 있습니다.")
+    store = db()
+    snap = store.collection("affective_surveys").document(survey_id).get()
+    if not snap.exists:
+        raise HTTPException(404, "설문이 없습니다.")
+    survey = snap.to_dict() or {}
+    if not affective_assigned(survey, user):
+        raise HTTPException(403, "배정된 설문이 아닙니다.")
+    response = store.collection("affective_responses").document(f"{survey_id}_{user['id']}").get().to_dict() or {}
+    page_index = response.get("page_index", 0)
+    return {"id": survey_id, "title": survey["title"], "pages": survey["pages"],
+            "likert_labels": survey["likert_labels"],
+            "page_index": page_index, "answers": response.get("answers", {}),
+            "submitted_at": response.get("submitted_at"),
+            "question_order": affective_question_order(survey, survey_id, user["id"], page_index)
+            if page_index < len(survey["pages"]) else []}
+
+
+@app.post("/affective/surveys/{survey_id}/pages/{page_index}")
+def submit_affective_page(survey_id: str, page_index: int, body: AffectiveAnswersIn, user=Depends(principal)):
+    if user["role"] != "student":
+        raise HTTPException(403, "학생만 응답할 수 있습니다.")
+    store = db()
+    snap = store.collection("affective_surveys").document(survey_id).get()
+    if not snap.exists:
+        raise HTTPException(404, "설문이 없습니다.")
+    survey = snap.to_dict() or {}
+    if not affective_assigned(survey, user):
+        raise HTTPException(403, "배정된 설문이 아닙니다.")
+    if not 0 <= page_index < len(survey["pages"]):
+        raise HTTPException(400, "설문 페이지를 확인하세요.")
+    expected = {f"{factor['id']}:{index}"
+                for factor in survey["pages"][page_index]["factors"]
+                for index in range(len(factor["questions"]))}
+    if set(body.answers) != expected or any(type(value) is not int or not 1 <= value <= len(survey["likert_labels"])
+                                             for value in body.answers.values()):
+        raise HTTPException(400, "이 페이지의 모든 문항에 척도 범위 안에서 응답하세요.")
+    ref = store.collection("affective_responses").document(f"{survey_id}_{user['id']}")
+
+    @cloud_firestore.transactional
+    def write_page(tx):
+        current = ref.get(transaction=tx).to_dict() or {}
+        if current.get("submitted_at") or current.get("page_index", 0) != page_index:
+            raise HTTPException(409, "이미 저장된 페이지입니다. 설문을 새로고침하세요.")
+        finished = page_index + 1 == len(survey["pages"])
+        item = {"survey_id": survey_id, "student_id": user["id"],
+                "answers": {**current.get("answers", {}), **body.answers},
+                "page_index": page_index + 1, "updated_at": now()}
+        if finished:
+            item["submitted_at"] = now()
+        tx.set(ref, item)
+        return {"page_index": page_index + 1, "submitted_at": item.get("submitted_at")}
+
+    return write_page(store.transaction())
+
+
+@app.get("/affective/surveys/{survey_id}/results")
+def affective_results(survey_id: str, user=Depends(require_editor)):
+    survey = affective_survey_for_editor(survey_id, user)
+    store = db()
+    responses = []
+    allowed = readable_groups(user)
+    if survey.get("assignment_mode") == "groups":
+        student_ids = [snapshot.id for snapshot in store.collection("users").stream()
+                       if snapshot.get("role") == "student" and snapshot.get("group_id") in survey.get("group_ids", [])]
+        student_ids += [snapshot.get("student_id") for snapshot in store.collection("affective_responses")
+                        .where("survey_id", "==", survey_id).stream()]
+        student_ids = list(dict.fromkeys(student_ids))
+    else:
+        student_ids = survey.get("student_ids", [])
+    for uid in student_ids:
+        snap = store.collection("users").document(uid).get()
+        profile = snap.to_dict() or {}
+        if allowed is not None and profile.get("group_id") not in allowed:
+            continue
+        response = store.collection("affective_responses").document(f"{survey_id}_{uid}").get().to_dict() or {}
+        responses.append({"student_id": uid, "student_name": profile.get("display_name", uid),
+                          "group_id": profile.get("group_id"), "page_index": response.get("page_index", 0),
+                          "answers": response.get("answers", {}), "submitted_at": response.get("submitted_at")})
+    return {"survey": {"id": survey_id, "title": survey["title"], "pages": survey["pages"],
+                       "likert_labels": survey["likert_labels"]}, "responses": responses}

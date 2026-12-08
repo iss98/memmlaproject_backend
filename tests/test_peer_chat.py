@@ -39,14 +39,21 @@ class Document:
     def get(self, **kwargs):
         return Snapshot(self, self.store.documents.get(self.path))
 
+    def set(self, data, merge=False):
+        if merge:
+            self.store.documents.setdefault(self.path, {}).update(deepcopy(data))
+        else:
+            self.store.documents[self.path] = deepcopy(data)
+
 
 class Collection:
-    def __init__(self, store, path, order=None, descending=False, maximum=None):
+    def __init__(self, store, path, order=None, descending=False, maximum=None, filters=None):
         self.store = store
         self.path = path
         self.order = order
         self.descending = descending
         self.maximum = maximum
+        self.filters = filters or []
 
     def document(self, document_id=None):
         if document_id is None:
@@ -55,14 +62,23 @@ class Collection:
         return Document(self.store, (*self.path, document_id))
 
     def order_by(self, field, direction="ASCENDING"):
-        return Collection(self.store, self.path, field, direction == "DESCENDING", self.maximum)
+        return Collection(self.store, self.path, field, direction == "DESCENDING", self.maximum, self.filters)
 
     def limit(self, count):
-        return Collection(self.store, self.path, self.order, self.descending, count)
+        return Collection(self.store, self.path, self.order, self.descending, count, self.filters)
+
+    def where(self, field, operation, value):
+        return Collection(self.store, self.path, self.order, self.descending, self.maximum,
+                          [*self.filters, (field, operation, value)])
 
     def stream(self, **kwargs):
         matching = [Snapshot(Document(self.store, path), data) for path, data in self.store.documents.items()
                     if path[:-1] == self.path]
+        for field, operation, value in self.filters:
+            if operation == "array_contains":
+                matching = [item for item in matching if value in (item.data.get(field) or [])]
+            elif operation == "==":
+                matching = [item for item in matching if item.data.get(field) == value]
         if self.order:
             matching.sort(key=lambda snapshot: snapshot.get(self.order), reverse=self.descending)
         return iter(matching[:self.maximum])
@@ -191,7 +207,8 @@ class PeerChatTests(unittest.TestCase):
                 with self.assertRaises(HTTPException) as raised:
                     self.send()
                 self.assertEqual(raised.exception.status_code, status)
-                self.assertEqual(self.store.documents, original)
+                self.assertEqual(self.written_messages("6_student"), [])
+                self.assertEqual(self.store.documents[self.chat_path]["last_turn_id"], original[self.chat_path]["last_turn_id"])
 
     def test_stage_changed_during_generation_writes_no_messages(self):
         def advance_stage(**kwargs):
