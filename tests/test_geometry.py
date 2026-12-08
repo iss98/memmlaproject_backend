@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 from openpyxl import Workbook
 
-from app import geometry
+from app import geometry, main
 from test_peer_chat import MemoryFirestore, Transaction
 
 
@@ -38,6 +38,11 @@ class GeometryTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as denied:
             geometry.student_set("s1", {"id": "student-b", "role": "student", "group_id": "group-b"})
         self.assertEqual(denied.exception.status_code, 403)
+
+    def test_assigned_set_appears_on_student_home_without_group_toggle(self):
+        self.store.documents[("groups", "group-a")]["experiment_ids"] = []
+        with patch.object(main, "db", return_value=self.store):
+            self.assertIn("geometry", main.home(self.student)["experiment_ids"])
 
     def test_strokes_erases_and_help_are_time_stamped_and_visible_to_teacher(self):
         stroke_id = "11111111-1111-4111-8111-111111111111"

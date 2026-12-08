@@ -276,6 +276,10 @@ def home(user=Depends(principal)):
     experiment_ids = set()
     for group in groups:
         experiment_ids.update(group.get("experiment_ids", []))
+    if user["role"] == "student" and user.get("group_id"):
+        assigned_geometry = db().collection("geometry_sets").where("group_ids", "array_contains", user["group_id"]).limit(1).stream()
+        if next(assigned_geometry, None) is not None:
+            experiment_ids.add("geometry")
     if user["role"] == "admin":
         experiment_ids = {"mccba", "modeling", "geometry"}
     return {"user": user, "groups": groups, "experiment_ids": sorted(experiment_ids)}
