@@ -1094,5 +1094,7 @@ def affective_results(survey_id: str, user=Depends(require_editor)):
 
 
 from .geometry import router as geometry_router
+from .mccba import router as mccba_router
 
 app.include_router(geometry_router)
+app.include_router(mccba_router)

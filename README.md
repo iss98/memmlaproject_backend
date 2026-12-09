@@ -18,6 +18,12 @@ Python/FastAPI 백엔드입니다. Firebase Authentication 토큰을 검증하�
 
 정의적 영역 설문은 `affective_factors`, `affective_surveys`, `affective_responses` 컬렉션을 사용합니다. 교사·관리자가 factor와 설문을 만들고 그룹을 배정합니다. 해당 그룹에 새로 들어온 학생도 자동으로 설문에 참여할 수 있습니다. 학생에게는 페이지별 문항 순서를 섞어서 보여 주며 마지막 페이지 저장 시 제출합니다. 구성과 현재 규칙은 주 작업 공간의 `AFFECTIVE_SURVEY.md`를 참조하세요.
 
+MCCBA는 `/mccba` API와 `mccba_problems_v2`, `mccba_sessions_v2`, `mccba_hint_events_v2` 컬렉션을 사용합니다. 교사·관리자가 예시 JSON을 내려받고 같은 스키마의 문제를 여러 건 등록합니다. MCCBA가 배정된 그룹의 학생은 문제마다 15분 음성 풀이, 힌트 1~4, 전사, 회고 질문과 평정을 진행합니다. 문제 원본의 힌트·정답·참조 경로는 학생 목록 API에서 반환하지 않습니다. 음성은 `MCCBA_AUDIO_BUCKET` 또는 `IMAGE_BUCKET`에 `mccba-v2/` 경로로 저장합니다. `OPENAI_API_KEY`가 없으면 학생이 종료 후 전사문을 직접 입력할 수 있습니다. `MCCBA_LLM_PROVIDER=mock`은 데모 질문·평정이며 운영 모델을 사용하려면 `openai`/`google`과 모델 설정이 필요합니다. 자세한 범위는 `../MCCBA_MIGRATION.md`를 참조하세요.
+
+본 문제 전 `/mccba/problems/{problem_id}/audio-check`에서 짧은 녹음을 전사해 목소리 입력을 확인합니다. 이 단계에는 15분 제한이 적용되지 않습니다. 문제별 이미지는 JSON 등록 후 별도로 첨부하며 `IMAGE_BUCKET`에 저장합니다. 학생 본인과 담당 교사·관리자는 인증된 `/mccba/sessions/{session_id}/audio`에서 풀이 녹음을 다시 들을 수 있습니다. 힌트 클릭 시각과 풀이 시작 후 경과 초는 별도 이벤트에 보관하고 회고 질문 생성에도 전달합니다.
+
+관리자는 MCCBA 화면의 **MCCBA 참여 그룹**에서 기존 그룹을 배정하거나 해제할 수 있습니다. 다른 실험의 배정은 유지됩니다.
+
 ## 로컬 실행
 
 1. Firebase 프로젝트에서 Firestore 데이터베이스를 **Production mode**로 만들고, Authentication의 이메일/비밀번호 로그인 방식을 켭니다. 사진 업로드를 사용할 때 Cloud Storage 버킷도 만듭니다.
