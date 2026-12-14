@@ -11,7 +11,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 
 import firebase_admin
 import httpx
@@ -41,6 +41,13 @@ def now():
 
 def record(snapshot):
     return {"id": snapshot.id, **(snapshot.to_dict() or {})}
+
+
+def group_student(snapshot):
+    profile = record(snapshot)
+    profile.pop("grade", None)
+    profile.pop("gender", None)
+    return profile
 
 
 def username_email(username: str):
@@ -107,6 +114,14 @@ class UserIn(BaseModel):
     role: Literal["student", "teacher"]
     group_id: str | None = None
     group_ids: list[str] = Field(default_factory=list)
+
+
+Gender = Literal["female", "male", "other", "prefer_not_to_say"]
+
+
+class DemographicsIn(BaseModel):
+    grade: int = Field(ge=0, le=12, strict=True)
+    gender: Gender
 
 
 class PhaseIn(BaseModel):
@@ -268,6 +283,35 @@ def me(user=Depends(principal)):
     return user
 
 
+@app.post("/me/demographics")
+def complete_demographics(body: DemographicsIn, user=Depends(principal)):
+    store = db()
+    ref = store.collection("users").document(user["id"])
+
+    @cloud_firestore.transactional
+    def save_missing_fields(transaction):
+        snapshot = ref.get(transaction=transaction)
+        if not snapshot.exists:
+            raise HTTPException(403, "등록되지 않은 계정입니다.")
+        profile = record(snapshot)
+        minimum_grade = 1 if profile["role"] == "student" else 0
+        if body.grade < minimum_grade:
+            raise HTTPException(422, "학생은 학년을 선택해야 합니다.")
+
+        changes = {}
+        grade = profile.get("grade")
+        if type(grade) is not int or not minimum_grade <= grade <= 12:
+            changes["grade"] = body.grade
+        if profile.get("gender") not in get_args(Gender):
+            changes["gender"] = body.gender
+        if changes:
+            transaction.update(ref, changes)
+            profile.update(changes)
+        return profile
+
+    return save_missing_fields(store.transaction())
+
+
 @app.get("/home")
 def home(user=Depends(principal)):
     groups = [record(s) for s in db().collection("groups").stream()]
@@ -299,7 +343,7 @@ def group_results(group_id: str, user=Depends(principal)):
     group = db().collection("groups").document(group_id).get()
     if not group.exists:
         raise HTTPException(404, "그룹이 없습니다.")
-    students = [record(s) for s in db().collection("users").where("group_id", "==", group_id).stream()]
+    students = [group_student(s) for s in db().collection("users").where("group_id", "==", group_id).stream()]
     subgroups = []
     for snap in db().collection("modeling_subgroups").where("group_id", "==", group_id).stream():
         item = record(snap)
@@ -507,20 +551,26 @@ def chat_id(stage: int, user_id: str):
     return f"{stage}_{'group' if stage < 5 or stage >= 15 else user_id}"
 
 
-ALIAS_NAMES = ("철수", "영희", "민수")
+PROBLEM_ALIAS_NAMES = (
+    ("철수", "영희", "민수"),
+    ("지호", "민지", "성윤"),
+    ("서준", "수아", "도윤"),
+    ("하준", "지우", "예린"),
+)
 
 
 def aliases(subgroup: dict, stage: int, viewer_id: str):
-    members = subgroup["student_ids"]
-    offset = int(hashlib.sha256(subgroup["id"].encode()).hexdigest(), 16) % 3
-    names = {uid: ALIAS_NAMES[(index + offset + stage // 5) % 3]
-             for index, uid in enumerate(members)}
+    problem = stage // 5
+    pool = PROBLEM_ALIAS_NAMES[problem]
+    offset = int(hashlib.sha256(subgroup["id"].encode()).hexdigest(), 16) % len(pool)
+    names = {uid: pool[(index + offset + problem) % len(pool)]
+             for index, uid in enumerate(subgroup["student_ids"])}
     if stage < 5 or stage >= 15:
         return names
-    own_index = ALIAS_NAMES.index(names[viewer_id])
+    own_index = pool.index(names[viewer_id])
     return {viewer_id: names[viewer_id],
-            "peer_realistic": ALIAS_NAMES[(own_index + 1) % 3],
-            "peer_mathematical": ALIAS_NAMES[(own_index + 2) % 3]}
+            "peer_realistic": pool[(own_index + 1) % len(pool)],
+            "peer_mathematical": pool[(own_index + 2) % len(pool)]}
 
 
 def public_message(subgroup: dict, stage: int, message: dict, viewer_id: str, student_view=False):
@@ -613,7 +663,13 @@ def modeling_logs(subgroup_id: str, user=Depends(principal)):
         viewer = audience if audience != "group" else subgroup["student_ids"][0]
         messages = sorted([public_message(subgroup, stage, record(s), viewer)
                            for s in chat.reference.collection("messages").stream()], key=lambda m: m["created_at"])
-        preferences = [record(s) for s in chat.reference.collection("preferences").stream()]
+        names = aliases(subgroup, stage, viewer)
+        preferences = []
+        for snapshot in chat.reference.collection("preferences").stream():
+            preference = record(snapshot)
+            voter = preference.get("student_id") or snapshot.id
+            preferences.append({**preference, "student_id": voter, "voter_alias": names.get(voter),
+                                "choice_alias": names.get(preference.get("choice")) or preference.get("alias")})
         if messages or preferences:
             logs.append({"chat_id": chat.id, "stage": stage, "audience": audience,
                          "messages": messages, "preferences": preferences})
@@ -815,6 +871,9 @@ def send_message(subgroup_id: str, body: MessageIn, user=Depends(principal)):
     write_message(store.transaction())
     return {"ok": True}
 
+PEER_STAGE_DELAY_SECONDS = 7
+
+
 @app.post("/modeling/{subgroup_id}/ready")
 def ready(subgroup_id: str, body: ReadyIn, user=Depends(principal)):
     if user["role"] != "student":
@@ -837,7 +896,7 @@ def ready(subgroup_id: str, body: ReadyIn, user=Depends(principal)):
             flags = dict(item["ready"])
             flags[uid] = True
             deadlines = dict(item.get("ready_until", {}))
-            deadlines[uid] = time.time() + random.uniform(15, 20)
+            deadlines[uid] = time.time() + PEER_STAGE_DELAY_SECONDS
             tx.update(ref, {"ready": flags, "ready_until": deadlines, "updated_at": now()})
             return {"advanced": False, "stage": body.stage}
         try:
@@ -895,7 +954,7 @@ def affective_editor(user=Depends(require_editor)):
     allowed = readable_groups(user)
     groups = [record(s) for s in store.collection("groups").stream()
               if allowed is None or s.id in allowed]
-    students = [record(s) for s in store.collection("users").stream()
+    students = [group_student(s) for s in store.collection("users").stream()
                 if s.get("role") == "student" and (allowed is None or s.get("group_id") in allowed)]
     surveys = [record(s) for s in store.collection("affective_surveys").stream()]
     if allowed is not None:

@@ -3,8 +3,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
+from app import main
 from app.main import LoginIn, RefreshIn, login, refresh_session
+from test_peer_chat import MemoryFirestore, transactional
 
 
 class AuthTests(unittest.TestCase):
@@ -49,6 +52,54 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(result["refresh_token"], "new-refresh")
         profile.assert_called_once_with("uid-1")
         self.assertEqual(request.call_args.kwargs["data"]["grant_type"], "refresh_token")
+
+
+class DemographicsTests(unittest.TestCase):
+    path = "/me/demographics"
+    headers = {"Authorization": "Bearer test-token"}
+
+    def setUp(self):
+        self.client = TestClient(main.app)
+        self.student = {"role": "student", "grade": 7, "group_id": "group", "display_name": "Student"}
+        self.teacher = {"role": "teacher", "gender": "female", "group_ids": ["group"]}
+        self.student_ref = ("users", "student")
+        self.teacher_ref = ("users", "teacher")
+        self.store = MemoryFirestore({self.student_ref: dict(self.student), self.teacher_ref: dict(self.teacher),
+                                      ("groups", "group"): {"name": "Class"}})
+        self.enterContext(patch.object(main, "db", return_value=self.store))
+        self.enterContext(patch.object(main.cloud_firestore, "transactional", transactional))
+        self.verify = self.enterContext(patch.object(main.auth, "verify_id_token", return_value={"uid": "student"}))
+
+    def test_only_fills_missing_field_and_keeps_user_scope_on_retry(self):
+        result = self.client.post(self.path, headers=self.headers,
+                                  json={"grade": 9, "gender": "male", "id": "teacher"})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), {"id": "student", **self.student, "gender": "male"})
+        retry = self.client.post(self.path, headers=self.headers, json={"grade": 10, "gender": "other"})
+        self.assertEqual(retry.json(), result.json())
+        self.assertEqual(self.store.documents[self.student_ref], {**self.student, "gender": "male"})
+        self.assertEqual(self.store.documents[self.teacher_ref], self.teacher)
+
+    def test_validates_missing_fields_and_staff_grade_option(self):
+        self.assertEqual(self.client.post(self.path, json={"grade": 8, "gender": "other"}).status_code, 401)
+        for grade, gender in ((0, "male"), (True, "male"), (13, "male"), (8, "invalid")):
+            with self.subTest(grade=grade, gender=gender):
+                response = self.client.post(self.path, headers=self.headers, json={"grade": grade, "gender": gender})
+                self.assertEqual(response.status_code, 422)
+        self.verify.return_value = {"uid": "teacher"}
+        result = self.client.post(self.path, headers=self.headers, json={"grade": 0, "gender": "prefer_not_to_say"})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), {"id": "teacher", **self.teacher, "grade": 0})
+
+    def test_teacher_group_responses_exclude_demographics(self):
+        self.store.documents[self.student_ref] = {**self.student, "gender": "other"}
+        self.verify.return_value = {"uid": "teacher"}
+        for path in ("/groups/group/results", "/geometry/groups/group/results", "/affective/editor"):
+            with self.subTest(path=path):
+                result = self.client.get(path, headers=self.headers)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json()["students"], [{"id": "student", "role": "student",
+                                                               "display_name": "Student", "group_id": "group"}])
 
 
 if __name__ == "__main__":

@@ -644,11 +644,13 @@ def get_help(set_id: str, problem_id: str, kind: str, user=Depends(principal)):
 
 @router.get("/groups/{group_id}/results")
 def group_results(group_id: str, user=Depends(require_editor)):
+    from .main import group_student
+
     can_read_group(user, group_id)
     store = db()
     if not store.collection("groups").document(group_id).get().exists:
         raise HTTPException(404, "그룹이 없습니다.")
-    students = sorted((record(s) for s in store.collection("users").where("group_id", "==", group_id).stream()
+    students = sorted((group_student(s) for s in store.collection("users").where("group_id", "==", group_id).stream()
                        if (s.to_dict() or {}).get("role") == "student"),
                       key=lambda item: (student_order_key(item.get("display_name") or item["id"]), item["id"]))
     sets = [record(s) for s in store.collection("geometry_sets").stream()

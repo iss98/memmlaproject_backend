@@ -20,17 +20,16 @@ class ModelingFlowTests(unittest.TestCase):
     def test_private_ready_waits_then_advances_after_deadline(self):
         with patch.object(main, "db", return_value=self.store), \
              patch.object(main.cloud_firestore, "transactional", transactional), \
-             patch.object(main.time, "time", return_value=1000), \
-             patch.object(main.random, "uniform", return_value=17):
+             patch.object(main.time, "time", return_value=1000):
             result = main.ready("team", main.ReadyIn(stage=6), {"id": "a", "role": "student"})
             self.assertFalse(result["advanced"])
             self.assertEqual(self.item["positions"]["a"], 6)
-            self.assertEqual(self.item["ready_until"]["a"], 1017)
+            self.assertEqual(self.item["ready_until"]["a"], 1007)
             main.resolve_delayed(self.store.collection("modeling_subgroups").document("team"))
             self.assertEqual(self.item["positions"]["a"], 6)
         with patch.object(main, "db", return_value=self.store), \
              patch.object(main.cloud_firestore, "transactional", transactional), \
-             patch.object(main.time, "time", return_value=1017):
+             patch.object(main.time, "time", return_value=1007):
             main.resolve_delayed(self.store.collection("modeling_subgroups").document("team"))
             self.assertEqual(self.item["positions"]["a"], 7)
             self.assertFalse(self.item["ready"]["a"])
@@ -52,12 +51,36 @@ class ModelingFlowTests(unittest.TestCase):
 
     def test_aliases_change_by_problem_and_student_messages_hide_role(self):
         subgroup = {"id": "team", **self.item}
-        self.assertNotEqual(main.aliases(subgroup, 0, "a")["a"], main.aliases(subgroup, 5, "a")["a"])
+        pools = []
+        for first_stage in (0, 5, 10, 15):
+            assigned = main.aliases(subgroup, first_stage, "a")
+            self.assertEqual(assigned, main.aliases(subgroup, first_stage + 4, "a"))
+            pool = set(assigned.values())
+            self.assertEqual(len(pool), 3)
+            self.assertTrue(all(pool.isdisjoint(previous) for previous in pools))
+            pools.append(pool)
         message = main.public_message(subgroup, 6, {"sender_id": "peer_realistic", "peer_role": "realistic",
                              "kind": "participant", "text": "생각해 볼까?"}, "a", student_view=True)
         self.assertNotIn("peer_role", message)
         self.assertNotIn("kind", message)
         self.assertNotIn("sender_id", message)
+        self.assertEqual(message["sender_name"], main.aliases(subgroup, 6, "a")["peer_realistic"])
+
+    def test_logs_use_stage_names_for_stored_preference_ids(self):
+        subgroup = {"id": "team", **self.item}
+        names = main.aliases(subgroup, 6, "a")
+        chat_path = (*self.path, "chats", "6_a")
+        self.store.documents[chat_path] = {"stage": 6, "audience": "a"}
+        self.store.documents[(*chat_path, "preferences", "a")] = {
+            "choice": "peer_mathematical", "alias": "이전 이름"
+        }
+        with patch.object(main, "db", return_value=self.store):
+            logs = main.modeling_logs("team", {"id": "teacher", "role": "teacher",
+                                              "group_ids": ["group"]})["logs"]
+        preference = logs[0]["preferences"][0]
+        self.assertEqual(preference["student_id"], "a")
+        self.assertEqual(preference["voter_alias"], names["a"])
+        self.assertEqual(preference["choice_alias"], names["peer_mathematical"])
 
     def test_export_creates_one_sheet_per_selected_pair(self):
         subgroup = {"id": "team", **self.item}
