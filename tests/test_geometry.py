@@ -9,7 +9,12 @@ from pydantic import ValidationError
 
 from app import geometry, main
 from app.geometry_ai import chunk_strokes
-from test_peer_chat import MemoryFirestore, Transaction
+from test_peer_chat import MemoryFirestore, Transaction, transactional
+
+
+def step_scaffolds():
+    return {"steps": [{"step_id": "S1", "student_action": "밑변과 높이를 확인한다", "justification": "넓이 공식"}],
+            "hints": [{"hint_id": "H1", "step_id": "S1", "question": "높이는 어디인가요?", "image": "a" * 32 + ".png"}]}
 
 
 class GeometryTests(unittest.TestCase):
@@ -17,13 +22,16 @@ class GeometryTests(unittest.TestCase):
     teacher = {"id": "teacher", "role": "teacher", "group_ids": ["group-a"]}
 
     def setUp(self):
+        tx_patch = patch.object(geometry.cloud_firestore, "transactional", transactional)
+        tx_patch.start()
+        self.addCleanup(tx_patch.stop)
         self.store = MemoryFirestore({
             ("groups", "group-a"): {"name": "A"},
             ("groups", "group-b"): {"name": "B"},
             ("users", "student-a"): {"role": "student", "group_id": "group-a", "display_name": "가"},
             ("geometry_problems", "p1"): {"stem": "삼각형의 넓이를 구하라", "solution": "밑변 곱하기 높이 나누기 2",
                                            "answer": "12", "scaffolding": "높이를 찾아보세요.", "image_url": "",
-                                           "created_at": "2026-01-01", "created_by": "teacher"},
+                                           "created_at": "2026-01-01", "created_by": "teacher", **step_scaffolds()},
             ("geometry_sets", "s1"): {"name": "형성 1", "kind": "formative", "problem_ids": ["p1"], "group_ids": ["group-a"], "scaffold_scheme_version": 1, "scaffold_rotation_by_student": {"student-a": 0}},
         })
         self.store.batch = lambda: Transaction(self.store)
@@ -160,7 +168,7 @@ class GeometryTests(unittest.TestCase):
     def test_four_way_assignment_balances_each_problem_and_never_repeats(self):
         for number in range(2, 9):
             self.store.documents[("geometry_problems", f"p{number}")] = {
-                "stem": f"문제 {number}", "solution": "풀이", "answer": "1", "scaffolding": "고정 도움"}
+                "stem": f"문제 {number}", "solution": "풀이", "answer": "1", "scaffolding": "고정 도움", **step_scaffolds()}
         for letter in "bcd":
             self.store.documents[("users", f"student-{letter}")] = {
                 "role": "student", "group_id": "group-a", "display_name": letter}
@@ -188,7 +196,7 @@ class GeometryTests(unittest.TestCase):
         for problem_id in study_set["problem_ids"]:
             self.assertEqual({geometry.scaffold_kind(study_set, problem_id, student_id)
                               for student_id in study_set["scaffold_rotation_by_student"]}, set(geometry.SCAFFOLD_KINDS))
-        self.store.documents[("geometry_problems", "p2")]["scaffolding"] = ""
+        self.store.documents[("geometry_problems", "p2")]["hints"] = []
         with self.assertRaises(HTTPException):
             geometry.create_set(geometry.SetIn(name="셋", kind="formative",
                                               problem_ids=["p1", "p2", "p3", "p4"], group_ids=["group-a"]), self.teacher)
@@ -219,8 +227,7 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(rating_required.exception.status_code, 409)
         with self.assertRaises(HTTPException):
             geometry.save_answer("s1", "p1", geometry.AnswerIn(answer="13"), self.student)
-        with self.assertRaises(HTTPException):
-            geometry.get_assigned_help("s1", "p1", self.student)
+        self.assertEqual(geometry.get_assigned_help("s1", "p1", self.student)["id"], help_item["id"])
         rated = geometry.rate_helpfulness("s1", "p1", geometry.HelpfulnessIn(rating=3), self.student)
         self.assertEqual(rated["rating"], 3)
         self.assertEqual(geometry.student_events("s1", "p2", self.student), [])
@@ -230,7 +237,7 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(results["allocations"][0]["kind"], "fixed")
         self.assertEqual(results["attempts"][0]["helpfulness_rating"], 3)
 
-    def test_handwriting_is_locked_after_help_is_received(self):
+    def test_handwriting_continues_after_help_is_received(self):
         stroke_id = "11111111-1111-4111-8111-111111111111"
         stroke = geometry.EventIn(id=stroke_id, type="stroke", points=[geometry.PointIn(x=.2, y=.3, t=1)],
                                   started_at="2026-12-08T01:00:00Z", ended_at="2026-12-08T01:00:01Z")
@@ -242,10 +249,9 @@ class GeometryTests(unittest.TestCase):
         erase = geometry.EventIn(id="33333333-3333-4333-8333-333333333333", type="erase", stroke_id=stroke_id,
                                  started_at="2026-12-08T01:00:04Z", ended_at="2026-12-08T01:00:04Z")
         for event in (next_stroke, erase):
-            with self.assertRaises(HTTPException) as locked:
-                geometry.add_event("s1", "p1", event, self.student)
-            self.assertEqual(locked.exception.status_code, 409)
-        self.assertEqual(len(geometry.student_events("s1", "p1", self.student)), 1)
+            geometry.add_event("s1", "p1", event, self.student)
+        self.assertEqual(len(geometry.student_events("s1", "p1", self.student)), 3)
+        self.assertEqual(len(geometry.attempt_detail("group-a", "s1_student-a_p1", self.teacher)["helps"]), 1)
 
     def test_assigned_formative_problem_cannot_lose_fixed_scaffold(self):
         body = geometry.ProblemIn(stem="문제", solution="풀이", answer="1", difficulty="easy", scaffolding="")
@@ -264,7 +270,7 @@ class GeometryTests(unittest.TestCase):
     def test_set_can_be_edited_before_activity_and_only_renamed_after(self):
         for number in range(2, 6):
             self.store.documents[("geometry_problems", f"p{number}")] = {
-                "stem": f"문제 {number}", "solution": "풀이", "answer": "1", "scaffolding": "도움"}
+                "stem": f"문제 {number}", "solution": "풀이", "answer": "1", "scaffolding": "도움", **step_scaffolds()}
         body = geometry.SetIn(name="원래 이름", kind="formative", problem_ids=["p1", "p2", "p3", "p4"],
                               group_ids=["group-a"])
         created = geometry.create_set(body, self.teacher)
@@ -296,7 +302,7 @@ class GeometryTests(unittest.TestCase):
     def test_unstarted_set_can_change_groups_and_rebuild_student_rotations(self):
         for number in range(2, 5):
             self.store.documents[("geometry_problems", f"p{number}")] = {
-                "stem": f"문제 {number}", "solution": "풀이", "answer": "1", "scaffolding": "도움"}
+                "stem": f"문제 {number}", "solution": "풀이", "answer": "1", "scaffolding": "도움", **step_scaffolds()}
         self.store.documents[("users", "student-b")] = {"role": "student", "group_id": "group-b"}
         admin = {"id": "admin", "role": "admin"}
         original = geometry.SetIn(name="이동 전", kind="formative", problem_ids=["p1", "p2", "p3", "p4"],
@@ -323,7 +329,7 @@ class GeometryTests(unittest.TestCase):
                 "role": "student", "group_id": "group-a", "display_name": name}
         for number in range(2, 5):
             self.store.documents[("geometry_problems", f"p{number}")] = {
-                "stem": f"문제 {number}", "solution": "풀이", "answer": "1", "scaffolding": "도움"}
+                "stem": f"문제 {number}", "solution": "풀이", "answer": "1", "scaffolding": "도움", **step_scaffolds()}
         study_set = geometry.create_set(geometry.SetIn(name="평가", kind="formative",
                                                        problem_ids=["p1", "p2", "p3", "p4"],
                                                        group_ids=["group-a"]), self.teacher)

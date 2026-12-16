@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import geometry, geometry_ai
-from test_peer_chat import MemoryFirestore
+from test_peer_chat import MemoryFirestore, transactional
 
 
 def stroke(identifier, x, y, start, end):
@@ -71,7 +71,7 @@ class GeometryAITests(unittest.TestCase):
         store.documents[path] = {**stroke("a", .2, .3, 0, 1), "received_at": "2026-12-08T00:00:01Z"}
         transcripts = [geometry_ai.ChunkTranscript(chunk_id="a", text="2+2=5", uncertain=False)]
         assessment = geometry_ai.Assessment(status="incorrect", hint="다시 계산", error_text="덧셈 틀림", error_chunk_ids=["a"])
-        with patch.object(geometry, "db", return_value=store), patch.dict("os.environ", {"OPENAI_API_KEY": "test"}), \
+        with patch.object(geometry.cloud_firestore, "transactional", transactional), patch.object(geometry, "db", return_value=store), patch.dict("os.environ", {"OPENAI_API_KEY": "test"}), \
              patch.object(geometry, "transcribe_chunks", return_value=transcripts) as transcribe, \
              patch.object(geometry, "assess_chunks", return_value=assessment):
             result = geometry.get_help("set", "problem", "box", user)

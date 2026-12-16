@@ -7,13 +7,14 @@ import hashlib
 import logging
 import os
 import re
+import uuid
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
 from openpyxl import load_workbook
 from pydantic import BaseModel, Field
-from google.cloud import storage
+from google.cloud import storage, firestore as cloud_firestore
 
 from .geometry_ai import BOX_GAP, IDLE_MS, ChunkTranscript, assess_chunks, chunk_strokes, feedback_message, public_chunk, transcribe_chunks
 
@@ -50,6 +51,20 @@ def can_read_group(user, group_id):
         raise HTTPException(403, "이 그룹을 볼 권한이 없습니다.")
 
 
+class SolutionStep(BaseModel):
+    step_id: str = Field(min_length=1, max_length=80)
+    student_action: str = Field(min_length=1, max_length=3000)
+    justification: str = Field(default="", max_length=3000)
+
+
+class ScaffoldHint(BaseModel):
+    hint_id: str = Field(min_length=1, max_length=80)
+    step_id: str = Field(min_length=1, max_length=80)
+    question_level: str = Field(default="", max_length=80)
+    question: str = Field(min_length=1, max_length=5000)
+    image: str = ""
+
+
 class ProblemIn(BaseModel):
     stem: str = Field(min_length=1, max_length=10000)
     solution: str = Field(min_length=1, max_length=10000)
@@ -59,6 +74,13 @@ class ProblemIn(BaseModel):
     misconception_ids: list[str] = Field(default_factory=list, max_length=30)
     difficulty: Literal["easy", "medium", "difficult"]
     image_url: str = ""
+    title: str = Field(default="", max_length=300)
+    course: str = Field(default="", max_length=100)
+    steps: list[SolutionStep] = Field(default_factory=list, max_length=40)
+    hints: list[ScaffoldHint] = Field(default_factory=list, max_length=40)
+    target_cognitive_element_ids: list[str] = Field(default_factory=list, max_length=30)
+    target_misconception_ids: list[str] = Field(default_factory=list, max_length=30)
+    source_metadata: dict = Field(default_factory=dict)
 
 
 class CatalogIn(BaseModel):
@@ -100,7 +122,8 @@ class HelpfulnessIn(BaseModel):
     rating: Literal[1, 2, 3, 4]
 
 
-SCAFFOLD_KINDS = ("fixed", "hint", "box", "error")
+SCAFFOLD_KINDS = ("feedback", "box", "question", "image")
+LEGACY_SCAFFOLD_KINDS = ("fixed", "hint", "box", "error")
 
 
 def student_order_key(name: str):
@@ -115,7 +138,8 @@ def scaffold_kind(study_set, problem_id, student_id):
     if rotation is None:
         digest = hashlib.sha256(f'{study_set["id"]}:{student_id}'.encode()).digest()
         rotation = int.from_bytes(digest[:4], "big") % 4
-    return SCAFFOLD_KINDS[(study_set["problem_ids"].index(problem_id) + rotation) % 4]
+    kinds = SCAFFOLD_KINDS if study_set.get("scaffold_scheme_version", 1) >= 2 else LEGACY_SCAFFOLD_KINDS
+    return kinds[(study_set["problem_ids"].index(problem_id) + rotation) % 4]
 
 
 def editor_groups(user):
@@ -149,10 +173,26 @@ def ensure_unique_catalog_name(collection, name: str, exclude_id: str | None = N
 
 def problem_fields(body: ProblemIn, store):
     data = body.model_dump()
+    for row in data["steps"] + data["hints"]:
+        for key, value in row.items():
+            if isinstance(value, str):
+                row[key] = value.strip()
+        required = ("step_id", "hint_id", "question") if "hint_id" in row else ("step_id", "student_action")
+        if any(not row[key] for key in required):
+            raise HTTPException(400, "단계와 힌트의 필수 내용을 입력하세요.")
     if any(not data[key].strip() for key in ("stem", "solution", "answer")):
         raise HTTPException(400, "문제 글, 풀이, 정답을 입력하세요.")
     if data["image_url"] and not re.fullmatch(r"[a-f0-9]{32}\.(png|jpg|webp)", data["image_url"]):
         raise HTTPException(400, "이미지는 먼저 업로드한 파일을 선택하세요.")
+    step_ids = [step["step_id"] for step in data["steps"]]
+    hint_ids = [hint["hint_id"] for hint in data["hints"]]
+    if len(set(step_ids)) != len(step_ids) or len(set(hint_ids)) != len(hint_ids):
+        raise HTTPException(400, "풀이 단계 ID와 힌트 ID는 중복될 수 없습니다.")
+    for hint in data["hints"]:
+        if hint["step_id"] not in step_ids:
+            raise HTTPException(400, "힌트가 참조하는 풀이 단계가 없습니다.")
+        if hint["image"] and not re.fullmatch(r"[a-f0-9]{32}\.(png|jpg|webp)", hint["image"]):
+            raise HTTPException(400, "힌트 이미지는 먼저 업로드한 파일을 선택하세요.")
     for key, kind in (("cognitive_attribute_ids", "attributes"), ("misconception_ids", "misconceptions")):
         if len(set(data[key])) != len(data[key]):
             raise HTTPException(400, "인지요소와 오개념을 중복 없이 선택하세요.")
@@ -160,6 +200,11 @@ def problem_fields(body: ProblemIn, store):
         if any(not collection.document(item_id).get().exists for item_id in data[key]):
             raise HTTPException(400, "등록되지 않은 인지요소 또는 오개념이 있습니다.")
     return {key: value.strip() if isinstance(value, str) else value for key, value in data.items()}
+
+
+def require_step_scaffolds(problem):
+    if not problem.get("steps") or not problem.get("hints") or any(not hint.get("image") for hint in problem["hints"]):
+        raise HTTPException(400, "형성평가의 모든 문제에 풀이 단계와 질문·이미지 힌트를 등록하세요.")
 
 
 def problem_ai_context(problem, store):
@@ -229,12 +274,15 @@ def update_problem(problem_id: str, body: ProblemIn, _user=Depends(require_edito
     ref = store.collection("geometry_problems").document(problem_id)
     if not ref.get().exists:
         raise HTTPException(404, "기하 문제를 찾을 수 없습니다.")
-    if not body.scaffolding.strip() and any(
-        snap.get("kind") == "formative" and problem_id in snap.get("problem_ids")
-        for snap in store.collection("geometry_sets").stream()
-    ):
-        raise HTTPException(409, "형성평가 세트에 배정된 문제는 고정 스캐폴딩 문구를 비울 수 없습니다.")
-    ref.set({**problem_fields(body, store), "updated_at": now()}, merge=True)
+    fields = problem_fields(body, store)
+    for snap in store.collection("geometry_sets").stream():
+        study_set = snap.to_dict() or {}
+        if study_set.get("kind") == "formative" and problem_id in study_set.get("problem_ids", []):
+            if study_set.get("scaffold_scheme_version", 1) >= 2:
+                require_step_scaffolds(fields)
+            elif not body.scaffolding.strip():
+                raise HTTPException(409, "기존 형성평가에 배정된 문제의 고정 도움 문구는 유지하세요.")
+    ref.set({**fields, "updated_at": now()}, merge=True)
     return record(ref.get())
 
 
@@ -306,6 +354,49 @@ def create_set(body: SetIn, user=Depends(require_editor)):
     return {"id": ref.id, **item}
 
 
+@router.post("/problems/import-scaffolds")
+async def import_scaffolds(file: UploadFile = File(...), difficulty: Literal["easy", "medium", "difficult"] = Form(...),
+                           user=Depends(require_editor)):
+    from .geometry_import import read_bundle
+
+    data = await file.read(64 * 1024 * 1024 + 1)
+    if len(data) > 64 * 1024 * 1024:
+        raise HTTPException(400, "업로드 파일은 64MB 이하만 등록할 수 있습니다.")
+    store = db()
+    try:
+        drafts, assets = read_bundle(data, file.filename or "", difficulty)
+        problems = [problem_fields(ProblemIn(**draft), store) for draft in drafts]
+        for problem in problems:
+            require_step_scaffolds(problem)
+    except Exception as exc:
+        raise HTTPException(400, f"스캐폴딩 자료를 확인하세요: {exc}") from None
+    if assets:
+        bucket_name = os.getenv("IMAGE_BUCKET")
+        if not bucket_name:
+            raise HTTPException(503, "IMAGE_BUCKET 설정이 필요합니다.")
+        uploaded = []
+        try:
+            bucket = storage.Client().bucket(bucket_name)
+            for asset_id, content in assets.items():
+                blob = bucket.blob(f"modeling/{asset_id}")
+                uploaded.append(blob)
+                mime = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}[asset_id.split(".")[-1]]
+                blob.upload_from_string(content, content_type=mime)
+        except Exception:
+            for blob in uploaded:
+                try:
+                    blob.delete()
+                except Exception:
+                    logger.warning("Could not clean up scaffold image")
+            raise HTTPException(503, "힌트 이미지를 저장하지 못했습니다.") from None
+    batch = store.batch()
+    for fields in problems:
+        batch.set(store.collection("geometry_problems").document(),
+                  {**fields, "created_by": user["id"], "created_at": now()})
+    batch.commit()
+    return {"created": len(problems)}
+
+
 def set_has_attempts(store, set_id):
     return any(store.collection("geometry_attempts").where("set_id", "==", set_id).limit(1).stream())
 
@@ -327,15 +418,15 @@ def set_fields(body: SetIn, user, store):
         problem_snap = store.collection("geometry_problems").document(problem_id).get()
         if not problem_snap.exists:
             raise HTTPException(400, "선택한 문제가 없습니다.")
-        if body.kind == "formative" and not (problem_snap.to_dict() or {}).get("scaffolding", "").strip():
-            raise HTTPException(400, "형성평가의 모든 문제에 고정 스캐폴딩 문구를 입력하세요.")
+        if body.kind == "formative":
+            require_step_scaffolds(problem_snap.to_dict() or {})
     rotations = {}
     for group_id in body.group_ids:
         students = sorted((record(s) for s in store.collection("users").where("group_id", "==", group_id).stream()
                            if (s.to_dict() or {}).get("role") == "student"),
                           key=lambda item: (student_order_key(item.get("display_name") or item["id"]), item["id"]))
         rotations.update({student["id"]: index % 4 for index, student in enumerate(students)})
-    return {**body.model_dump(), "name": body.name.strip(), "scaffold_scheme_version": 1,
+    return {**body.model_dump(), "name": body.name.strip(), "scaffold_scheme_version": 2,
             "scaffold_rotation_by_student": rotations}
 
 
@@ -446,10 +537,6 @@ def add_event(set_id: str, problem_id: str, body: EventIn, user=Depends(principa
     attempt = ref.get().to_dict() or {}
     if attempt.get("submitted_at"):
         raise HTTPException(409, "제출한 문제는 수정할 수 없습니다.")
-    if study_set["kind"] == "formative" and (
-        attempt.get("help_kind") or any(ref.collection("helps").limit(1).stream())
-    ):
-        raise HTTPException(409, "도움을 받은 뒤에는 손글씨를 수정할 수 없습니다.")
     problem, first_activity = attempt_problem(ref, problem_id)
     events = ref.collection("events")
     existing = events.document(body.id).get()
@@ -463,10 +550,19 @@ def add_event(set_id: str, problem_id: str, body: EventIn, user=Depends(principa
     elif body.stroke_id:
         raise HTTPException(400, "획 이벤트에 지울 대상이 지정되었습니다.")
     item = {**body.model_dump(exclude={"id"}), "received_at": now()}
-    events.document(body.id).set(item)
-    ref.set({"set_id": set_id, "problem_id": problem_id, "student_id": user["id"],
-             "group_id": user.get("group_id"), "last_activity_at": item["received_at"],
-             **({"problem_snapshot": problem} if first_activity else {})}, merge=True)
+    @cloud_firestore.transactional
+    def write_event(transaction):
+        current = ref.get(transaction=transaction).to_dict() or {}
+        if current.get("submitted_at") or help_is_running(current):
+            raise HTTPException(409, "제출했거나 도움을 분석 중인 문제는 수정할 수 없습니다.")
+        if events.document(body.id).get(transaction=transaction).exists:
+            return
+        transaction.set(events.document(body.id), item)
+        transaction.set(ref, {"set_id": set_id, "problem_id": problem_id, "student_id": user["id"],
+                             "group_id": user.get("group_id"), "last_activity_at": item["received_at"],
+                             "ink_revision": current.get("ink_revision", 0) + 1,
+                             **({"problem_snapshot": problem} if first_activity else {})}, merge=True)
+    write_event(db().transaction())
     return {"id": body.id, **item}
 
 
@@ -480,7 +576,13 @@ def save_answer(set_id: str, problem_id: str, body: AnswerIn, user=Depends(princ
     item = {"set_id": set_id, "problem_id": problem_id, "student_id": user["id"],
             "group_id": user.get("group_id"), "answer": body.answer, "answer_saved_at": now(),
             **({"problem_snapshot": problem} if first_activity else {})}
-    ref.set(item, merge=True)
+    @cloud_firestore.transactional
+    def write_answer(transaction):
+        current = ref.get(transaction=transaction).to_dict() or {}
+        if current.get("submitted_at") or help_is_running(current):
+            raise HTTPException(409, "제출했거나 도움을 분석 중인 문제는 수정할 수 없습니다.")
+        transaction.set(ref, item, merge=True)
+    write_answer(db().transaction())
     return {key: value for key, value in item.items() if key != "problem_snapshot"}
 
 
@@ -548,12 +650,58 @@ def get_assigned_help(set_id: str, problem_id: str, user=Depends(principal)):
     return get_help(set_id, problem_id, scaffold_kind(study_set, problem_id, user["id"]), user)
 
 
+def help_is_running(attempt):
+    if not attempt.get("help_request_token"):
+        return False
+    started = datetime.fromisoformat(attempt["help_request_started_at"])
+    return (datetime.now(timezone.utc) - started).total_seconds() < 900
+
+
 @router.post("/sets/{set_id}/problems/{problem_id}/help/{kind}")
 def get_help(set_id: str, problem_id: str, kind: str, user=Depends(principal)):
     study_set = assigned_problem(set_id, problem_id, user)
+    kinds = SCAFFOLD_KINDS if study_set.get("scaffold_scheme_version", 1) >= 2 else LEGACY_SCAFFOLD_KINDS
     if study_set["kind"] != "formative":
         raise HTTPException(403, "총괄평가에는 도움받기가 없습니다.")
-    if kind not in SCAFFOLD_KINDS:
+    if kind not in kinds:
+        raise HTTPException(404, "없는 도움 유형입니다.")
+    if kind != scaffold_kind(study_set, problem_id, user["id"]):
+        raise HTTPException(403, "이 문제에 배정된 도움 유형이 아닙니다.")
+    ref = attempt_ref(set_id, problem_id, user["id"])
+    token = uuid.uuid4().hex
+
+    @cloud_firestore.transactional
+    def claim(transaction):
+        attempt = ref.get(transaction=transaction).to_dict() or {}
+        previous = list(ref.collection("helps").stream(transaction=transaction))
+        if previous:
+            return record(previous[0])
+        if attempt.get("submitted_at"):
+            raise HTTPException(409, "제출한 문제에서는 도움을 받을 수 없습니다.")
+        if help_is_running(attempt):
+            raise HTTPException(409, "이미 도움을 분석 중입니다. 잠시 기다려 주세요.")
+        transaction.set(ref, {"help_request_token": token, "help_request_started_at": now()}, merge=True)
+        return None
+
+    previous = claim(db().transaction())
+    if previous:
+        return previous
+    try:
+        return generate_help(set_id, problem_id, kind, user, token)
+    finally:
+        @cloud_firestore.transactional
+        def release(transaction):
+            current = ref.get(transaction=transaction).to_dict() or {}
+            if current.get("help_request_token") == token:
+                transaction.set(ref, {"help_request_token": None}, merge=True)
+        release(db().transaction())
+
+
+def generate_help(set_id, problem_id, kind, user, token):
+    study_set = assigned_problem(set_id, problem_id, user)
+    if study_set["kind"] != "formative":
+        raise HTTPException(403, "총괄평가에는 도움받기가 없습니다.")
+    if kind not in SCAFFOLD_KINDS + LEGACY_SCAFFOLD_KINDS:
         raise HTTPException(404, "없는 도움 유형입니다.")
     if kind != scaffold_kind(study_set, problem_id, user["id"]):
         raise HTTPException(403, "이 문제에 배정된 도움 유형이 아닙니다.")
@@ -565,6 +713,8 @@ def get_help(set_id: str, problem_id: str, kind: str, user=Depends(principal)):
     if previous:
         return previous[0]
     problem, first_activity = attempt_problem(ref, problem_id)
+    revision = attempt.get("ink_revision", 0)
+    original_answer = attempt.get("answer", "")
     if kind == "fixed":
         message = problem.get("scaffolding", "")
         if not message:
@@ -624,22 +774,61 @@ def get_help(set_id: str, problem_id: str, kind: str, user=Depends(principal)):
         current_ids = {snap.id for snap in ref.collection("events").stream()}
         if current_ids != event_ids:
             raise HTTPException(409, "분석 중 풀이가 바뀌었습니다. 도움을 다시 요청하세요.")
-        boxes = [public_chunk(chunk) for chunk in chunks if chunk["id"] in assessment.error_chunk_ids]
-        if kind != "box" or assessment.status != "incorrect":
-            boxes = []
-        item = {"kind": kind, "message": feedback_message(assessment, kind), "provided_at": now(),
+        chosen_hint = None
+        if kind in {"question", "image"} and assessment.status not in {"correct", "uncertain"}:
+            chosen_hint = next((hint for hint in problem.get("hints", [])
+                                if hint["hint_id"] == assessment.selected_hint_id), None)
+            matching = [hint for hint in problem.get("hints", []) if hint["step_id"] == assessment.current_step_id]
+            if not assessment.current_step_id or not chosen_hint or (matching and chosen_hint not in matching):
+                raise HTTPException(503, "풀이 단계에 맞는 힌트를 선택하지 못했습니다. 다시 요청하세요.")
+            if kind == "image" and not chosen_hint.get("image"):
+                raise HTTPException(409, "선택된 단계의 힌트 이미지를 등록하세요.")
+        box_ids = assessment.answer_chunk_ids if assessment.status == "correct" else assessment.error_chunk_ids
+        boxes = [{**public_chunk(chunk), "tone": "correct" if assessment.status == "correct" else "error"}
+                 for chunk in chunks if chunk["id"] in box_ids] if kind == "box" and assessment.status in {"correct", "incorrect"} else []
+        message = feedback_message(assessment, kind)
+        if chosen_hint:
+            message = chosen_hint["question"] if kind == "question" else "현재 풀이 단계에 맞는 그림을 확인해 보세요."
+        item = {"kind": kind, "provided_at": now(),
                 "status": assessment.status, "boxes": boxes, "error_chunk_ids": assessment.error_chunk_ids,
+                "answer_chunk_ids": assessment.answer_chunk_ids,
+                "current_step_id": assessment.current_step_id, "selected_hint_id": chosen_hint["hint_id"] if chosen_hint else "",
+                "hint_step_id": chosen_hint["step_id"] if chosen_hint else "", "message": message,
+                "image_url": chosen_hint["image"] if chosen_hint and kind == "image" else "",
                 "chunks": [public_chunk(chunk) for chunk in chunks],
                 "transcriptions": [entry.model_dump() for entry in transcripts],
                 "vision_model": os.getenv("GEOMETRY_VISION_MODEL", "gpt-6.2-sol"),
                 "reasoning_model": os.getenv("GEOMETRY_REASONING_MODEL", "gpt-6.2-astra")}
     help_ref = ref.collection("helps").document("assigned")
-    help_ref.set(item)
-    ref.set({"set_id": set_id, "problem_id": problem_id, "student_id": user["id"],
+    fields = {"set_id": set_id, "problem_id": problem_id, "student_id": user["id"],
              "group_id": user.get("group_id"), "last_activity_at": item["provided_at"], "help_kind": kind,
              "help_received_at": item["provided_at"],
-             **({"problem_snapshot": problem} if first_activity else {})}, merge=True)
-    return {"id": help_ref.id, **item}
+             **({"problem_snapshot": problem} if first_activity else {})}
+    if item.get("status") == "correct":
+        recognized = "\n".join(entry.text for entry in transcripts if entry.chunk_id in assessment.answer_chunk_ids)
+        fields.update({"answer": original_answer.strip() or recognized[:2000], "submitted_at": item["provided_at"],
+                       "answer_saved_at": item["provided_at"], "correct_at_help": True})
+        item.update({"answer": fields["answer"], "submitted_at": fields["submitted_at"]})
+
+    @cloud_firestore.transactional
+    def finish(transaction):
+        current = ref.get(transaction=transaction).to_dict() or {}
+        existing = help_ref.get(transaction=transaction)
+        progress = set_progress_ref(set_id, user["id"]).get(transaction=transaction).to_dict() or {}
+        if existing.exists:
+            return record(existing)
+        if progress.get("pending_rating_problem_id") not in (None, problem_id):
+            raise HTTPException(409, "제출한 문제의 도움 정도를 먼저 응답하세요.")
+        if current.get("help_request_token") != token or current.get("submitted_at") or current.get("ink_revision", 0) != revision or current.get("answer", "") != original_answer:
+            raise HTTPException(409, "분석 중 풀이가 바뀌었습니다. 도움을 다시 요청하세요.")
+        transaction.set(help_ref, item)
+        transaction.set(ref, {**fields, "help_request_token": None}, merge=True)
+        if fields.get("submitted_at"):
+            transaction.set(set_progress_ref(set_id, user["id"]),
+                            {"set_id": set_id, "student_id": user["id"], "pending_rating_problem_id": problem_id,
+                             "updated_at": fields["submitted_at"]}, merge=True)
+        return {"id": help_ref.id, **item}
+    return finish(db().transaction())
 
 
 @router.get("/groups/{group_id}/results")
