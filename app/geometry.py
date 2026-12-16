@@ -357,7 +357,7 @@ def create_set(body: SetIn, user=Depends(require_editor)):
 @router.post("/problems/import-scaffolds")
 async def import_scaffolds(file: UploadFile = File(...), difficulty: Literal["easy", "medium", "difficult"] = Form(...),
                            user=Depends(require_editor)):
-    from .geometry_import import read_bundle
+    from .geometry_import import plan_catalog_links, read_bundle
 
     data = await file.read(64 * 1024 * 1024 + 1)
     if len(data) > 64 * 1024 * 1024:
@@ -368,6 +368,11 @@ async def import_scaffolds(file: UploadFile = File(...), difficulty: Literal["ea
         problems = [problem_fields(ProblemIn(**draft), store) for draft in drafts]
         for problem in problems:
             require_step_scaffolds(problem)
+        catalogs = {kind: [record(snap) for snap in catalog_collection(store, kind).stream()]
+                    for kind in CATALOG_COLLECTIONS}
+        catalog_changes = plan_catalog_links(problems, catalogs)
+        if len(problems) + len(catalog_changes) > 500:
+            raise ValueError("문제와 새 분류가 많습니다. 합계 500개 이하로 나누어 올리세요.")
     except Exception as exc:
         raise HTTPException(400, f"스캐폴딩 자료를 확인하세요: {exc}") from None
     if assets:
@@ -390,6 +395,13 @@ async def import_scaffolds(file: UploadFile = File(...), difficulty: Literal["ea
                     logger.warning("Could not clean up scaffold image")
             raise HTTPException(503, "힌트 이미지를 저장하지 못했습니다.") from None
     batch = store.batch()
+    for (kind, item_id), change in catalog_changes.items():
+        fields = {key: value for key, value in change["fields"].items() if key != "id"}
+        if change["new"]:
+            fields.update(created_by=user["id"], created_at=now())
+        else:
+            fields["updated_at"] = now()
+        batch.set(catalog_collection(store, kind).document(item_id), fields, merge=True)
     for fields in problems:
         batch.set(store.collection("geometry_problems").document(),
                   {**fields, "created_by": user["id"], "created_at": now()})

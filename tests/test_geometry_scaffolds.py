@@ -221,11 +221,73 @@ class ScaffoldImportTests(unittest.TestCase):
         with patch.object(geometry, "db", return_value=store), patch.object(geometry.storage, "Client") as storage, patch.dict("os.environ", {"IMAGE_BUCKET": "test"}):
             result = asyncio.run(geometry.import_scaffolds(upload, "medium", {"id": "teacher"}))
         self.assertEqual(result, {"created": 1})
-        problem = next(iter(store.documents.values()))
+        problem = next(store.collection("geometry_problems").stream()).to_dict()
         self.assertEqual(problem["source_metadata"]["source_id"], "source")
         self.assertEqual(problem["target_cognitive_element_ids"], ["COG_M2_01"])
-        self.assertEqual(problem["cognitive_attribute_ids"], [])
+        catalog = list(store.collection("geometry_cognitive_attributes").stream())
+        self.assertEqual(len(catalog), 1)
+        self.assertEqual(catalog[0].to_dict()["name"], "COG_M2_01")
+        self.assertEqual(problem["cognitive_attribute_ids"], [catalog[0].id])
         storage.return_value.bucket.return_value.blob.return_value.upload_from_string.assert_called_once()
+
+    def import_payload(self, payload, store):
+        store.batch = lambda: Transaction(store)
+        upload = SimpleNamespace(filename="pilot.zip", read=AsyncMock(return_value=self.bundle(payload)))
+        with patch.object(geometry, "db", return_value=store), patch.object(geometry.storage, "Client"), patch.dict("os.environ", {"IMAGE_BUCKET": "test"}):
+            return asyncio.run(geometry.import_scaffolds(upload, "medium", {"id": "teacher"}))
+
+    def test_repeated_import_reuses_named_catalog_and_preserves_edits(self):
+        payload = self.payload()
+        teacher = payload["items"][0]["teacher"]
+        teacher["target_cognitive_elements"] = [{"id": "COG_M2_01", "name": "넓이", "description": "넓이의 관계"}]
+        teacher["target_misconceptions"] = [{"id": "MC_01", "name": "높이 혼동", "description": "높이를 구분하지 못함"}]
+        store = MemoryFirestore({("geometry_cognitive_attributes", "existing"): {"name": "넓이", "description": "교사가 수정한 설명"}})
+        self.import_payload(payload, store)
+        self.import_payload(payload, store)
+        self.assertEqual(len(list(store.collection("geometry_cognitive_attributes").stream())), 1)
+        self.assertEqual(store.documents[("geometry_cognitive_attributes", "existing")]["description"], "교사가 수정한 설명")
+        misconceptions = list(store.collection("geometry_misconceptions").stream())
+        self.assertEqual(len(misconceptions), 1)
+        self.assertEqual(misconceptions[0].to_dict()["name"], "높이 혼동")
+        for snap in store.collection("geometry_problems").stream():
+            self.assertEqual(snap.to_dict()["cognitive_attribute_ids"], ["existing"])
+            self.assertEqual(snap.to_dict()["misconception_ids"], [misconceptions[0].id])
+
+    def test_code_placeholder_can_be_enriched_later(self):
+        store = MemoryFirestore({})
+        self.import_payload(self.payload(), store)
+        payload = self.payload()
+        payload["items"][0]["teacher"]["target_cognitive_elements"] = [{"id": "COG_M2_01", "name": "넓이", "description": "넓이의 관계"}]
+        self.import_payload(payload, store)
+        catalog = list(store.collection("geometry_cognitive_attributes").stream())
+        self.assertEqual(len(catalog), 1)
+        self.assertEqual(catalog[0].to_dict()["name"], "넓이")
+
+    def test_missing_targets_create_no_catalog_and_shared_targets_create_once(self):
+        payload = self.payload()
+        payload["items"][0]["teacher"].pop("target_cognitive_element_ids")
+        store = MemoryFirestore({})
+        self.import_payload(payload, store)
+        self.assertEqual(list(store.collection("geometry_cognitive_attributes").stream()), [])
+        payload = self.payload()
+        payload["items"].append(deepcopy(payload["items"][0]))
+        self.import_payload(payload, store)
+        self.assertEqual(len(list(store.collection("geometry_cognitive_attributes").stream())), 1)
+
+    def test_conflicting_definitions_or_image_upload_failure_write_no_catalog(self):
+        payload = self.payload()
+        payload["items"][0]["teacher"]["target_cognitive_elements"] = [{"id": "COG_M2_01", "name": "넓이"}]
+        payload["items"].append(deepcopy(payload["items"][0]))
+        payload["items"][1]["teacher"]["target_cognitive_elements"][0]["name"] = "각도"
+        store = MemoryFirestore({})
+        with self.assertRaises(HTTPException):
+            self.import_payload(payload, store)
+        self.assertEqual(store.documents, {})
+        upload = SimpleNamespace(filename="pilot.zip", read=AsyncMock(return_value=self.bundle(self.payload())))
+        with patch.object(geometry, "db", return_value=store), patch.object(geometry.storage, "Client", side_effect=RuntimeError("offline")), patch.dict("os.environ", {"IMAGE_BUCKET": "test"}):
+            with self.assertRaises(HTTPException):
+                asyncio.run(geometry.import_scaffolds(upload, "medium", {"id": "teacher"}))
+        self.assertEqual(store.documents, {})
 
     def test_invalid_later_item_prevents_any_storage_or_database_write(self):
         payload = self.payload()

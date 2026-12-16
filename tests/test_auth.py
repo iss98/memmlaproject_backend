@@ -11,6 +11,15 @@ from test_peer_chat import MemoryFirestore, transactional
 
 
 class AuthTests(unittest.TestCase):
+    def test_verification_diagnostics_never_log_token_or_exception_values(self):
+        with patch.object(main.auth, "verify_id_token", side_effect=ValueError("Token used too early private-value")), self.assertLogs(main.logger, level="WARNING") as logs:
+            with self.assertRaises(HTTPException) as caught:
+                main.verify_login_token("private-token")
+        self.assertEqual(caught.exception.status_code, 502)
+        self.assertIn("token_not_yet_valid", logs.output[0])
+        self.assertNotIn("private-value", logs.output[0])
+        self.assertNotIn("private-token", logs.output[0])
+
     @patch.dict(os.environ, {"FIREBASE_WEB_API_KEY": "test-key"})
     @patch("app.main.auth_profile")
     @patch("app.main.auth.verify_id_token")

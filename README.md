@@ -93,6 +93,8 @@ service cloud.firestore {
 
 교사용 `/geometry/problems/import-scaffolds`는 multipart `file`(JSON/ZIP), `difficulty`(easy/medium/difficult)를 받습니다. ZIP에는 `pilot_scaffolds_4_v2.json`과 참조 이미지 폴더를 포함합니다. 파일의 옛 `.../scaffolds/<run>/hint_H1.png` 경로는 제공된 `scaffolding/<run>/hint_H1.png` 구조도 지원합니다. JSON 단독은 기존 업로드 이미지 ID를 사용합니다. JSON의 외부 목표 ID와 검증 메타데이터도 보존합니다. 모든 항목을 검증한 뒤 문제를 일괄 저장합니다.
 
+이 업로드의 목표 인지요소·오개념은 기존 관리 분류와 연결하고 없으면 자동 등록합니다. 코드만 있으면 코드를 이름으로 사용하며, 선택적인 명칭·설명 입력 형식과 기존 분류 재사용 규칙은 [분류 자동 등록 문서](docs/GEOMETRY_IMPORT_CATALOGS.md)를 따릅니다.
+
 
 MCCBA 마지막 후속 질문은 사용자 승인 프롬프트([전문](docs/MCCBA_FINAL_FOLLOWUP_PROMPT.md))를 사용합니다. 기본 질문과 첫 후속 질문 뒤에도 답변이 부족하면 원본 풀이 전사를 인용해 이유를 묻습니다. 실제 segment ID와 인용문을 검증하고, 근거가 없으면 인터뷰 답변 확인 질문으로 구분합니다. 첫 후속 질문의 기존 방식은 유지합니다. 공급자·모델·처리 시간·근거는 세션 metadata에 기록하며 교사 그룹 결과 API의 `interview_generation_history`로 확인합니다. 학생에게 내부 실행 기록을 보내지 않습니다.
 

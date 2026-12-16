@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import hashlib
 import io
+import logging
 import random
 import re
 import time
@@ -27,6 +28,21 @@ from .peer_catalog import public_catalog, valid_catalog_id
 from .progress import advance_progress
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+logger = logging.getLogger(__name__)
+
+
+def verify_login_token(token: str):
+    try:
+        return auth.verify_id_token(token)
+    except Exception as exc:
+        message = str(exc).lower()
+        reason = next((label for text, label in (
+            ("used too early", "token_not_yet_valid"), ("expired", "expired"),
+            ("audience", "project_mismatch"), ("issuer", "issuer_mismatch"),
+            ("certificate", "certificate_fetch"), ("signature", "signature"),
+        ) if text in message), "verification_failed")
+        logger.warning("Firebase login token verification: %s (%s)", reason, type(exc).__name__)
+        raise HTTPException(502, "인증 결과를 확인할 수 없습니다.") from None
 
 
 def db():
@@ -238,10 +254,7 @@ def login(body: LoginIn):
         raise HTTPException(502, "인증 서버 오류가 발생했습니다.")
     tokens = response.json()
     db()
-    try:
-        decoded = auth.verify_id_token(tokens["idToken"])
-    except Exception:
-        raise HTTPException(502, "인증 결과를 확인할 수 없습니다.") from None
+    decoded = verify_login_token(tokens["idToken"])
     if decoded["uid"] != tokens["localId"]:
         raise HTTPException(502, "인증 결과가 일치하지 않습니다.")
     auth_profile(decoded["uid"])
@@ -267,10 +280,7 @@ def refresh_session(body: RefreshIn):
         raise HTTPException(502, "인증 서버 오류가 발생했습니다.")
     tokens = response.json()
     db()
-    try:
-        decoded = auth.verify_id_token(tokens["id_token"])
-    except Exception:
-        raise HTTPException(502, "인증 결과를 확인할 수 없습니다.") from None
+    decoded = verify_login_token(tokens["id_token"])
     if decoded["uid"] != tokens["user_id"]:
         raise HTTPException(502, "인증 결과가 일치하지 않습니다.")
     auth_profile(decoded["uid"])
