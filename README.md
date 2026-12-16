@@ -92,3 +92,8 @@ service cloud.firestore {
 새 형성평가 세트는 `feedback`, `box`, `question`, `image`를 순환 배정합니다(`scaffold_scheme_version=2`). 기존 세트는 과거 배정을 유지합니다. 모든 새 유형은 청크 OCR과 풀이 분석을 거치며, 질문과 이미지는 등록된 `steps`와 `hints`에서 선택합니다. 완성된 정답 청크를 확인하면 자동 제출하고 도움 정도 응답을 받습니다.
 
 교사용 `/geometry/problems/import-scaffolds`는 multipart `file`(JSON/ZIP), `difficulty`(easy/medium/difficult)를 받습니다. ZIP에는 `pilot_scaffolds_4_v2.json`과 참조 이미지 폴더를 포함합니다. 파일의 옛 `.../scaffolds/<run>/hint_H1.png` 경로는 제공된 `scaffolding/<run>/hint_H1.png` 구조도 지원합니다. JSON 단독은 기존 업로드 이미지 ID를 사용합니다. JSON의 외부 목표 ID와 검증 메타데이터도 보존합니다. 모든 항목을 검증한 뒤 문제를 일괄 저장합니다.
+
+
+MCCBA 마지막 후속 질문은 사용자 승인 프롬프트([전문](docs/MCCBA_FINAL_FOLLOWUP_PROMPT.md))를 사용합니다. 기본 질문과 첫 후속 질문 뒤에도 답변이 부족하면 원본 풀이 전사를 인용해 이유를 묻습니다. 실제 segment ID와 인용문을 검증하고, 근거가 없으면 인터뷰 답변 확인 질문으로 구분합니다. 첫 후속 질문의 기존 방식은 유지합니다. 공급자·모델·처리 시간·근거는 세션 metadata에 기록하며 교사 그룹 결과 API의 `interview_generation_history`로 확인합니다. 학생에게 내부 실행 기록을 보내지 않습니다.
+
+`OPENAI_API_KEY`만 설정해도 MCCBA는 기본 `mock`입니다. 실제 모델은 `MCCBA_LLM_PROVIDER=openai`와 `MCCBA_OPENAI_MODEL`, 또는 `google`과 `MCCBA_GEMINI_MODEL`을 명시하고 서버를 재시작해야 합니다. 잘못된 공급자와 모델 호출 실패는 오류로 처리하며 조용히 데모로 전환하지 않습니다. 마지막 발문과 실행 경로 검증 결과는 [수정 기록](docs/MCCBA_INTERVIEW_UPDATE.md)을 참조하세요.

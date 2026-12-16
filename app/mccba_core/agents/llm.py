@@ -14,7 +14,7 @@ def get_chat_model():
     settings = get_settings()
     if settings.llm_provider == "openai":
         if not settings.openai_api_key or not settings.openai_chat_model:
-            raise RuntimeError("OPENAI_API_KEY and OPENAI_CHAT_MODEL are required")
+            raise RuntimeError("OPENAI_API_KEY and MCCBA_OPENAI_MODEL are required")
         from langchain_openai import ChatOpenAI
 
         model_options = {
@@ -33,8 +33,10 @@ def get_chat_model():
         )
     if settings.llm_provider == "google":
         if not settings.gemini_model:
-            raise RuntimeError("GEMINI_MODEL is required")
+            raise RuntimeError("MCCBA_GEMINI_MODEL is required")
         from langchain_google_genai import ChatGoogleGenerativeAI
 
         return ChatGoogleGenerativeAI(model=settings.gemini_model, temperature=0)
-    return None
+    if settings.llm_provider == "mock":
+        return None
+    raise RuntimeError("MCCBA_LLM_PROVIDER must be mock, openai, or google")

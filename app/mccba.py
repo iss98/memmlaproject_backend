@@ -6,6 +6,8 @@ import json
 import hashlib
 import os
 import re
+import logging
+from time import perf_counter
 from io import BytesIO
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,11 +21,13 @@ from pydantic import BaseModel, Field
 from .mccba_core.agents import prepare_interview_assets, rate_completed_interview
 from .mccba_core.agents.demo import is_answer_sufficient, make_followup, recommend_next_question
 from .mccba_core.agents.model import assess_answer_with_model, recommend_next_question_with_model
+from .mccba_core.agents.followup import make_final_followup
 from .mccba_core.config import get_settings
 from .mccba_core.models import HintUse, InterviewTurn, SessionState, StudySession, TranscriptSegment
 
 
 router = APIRouter(prefix="/mccba", tags=["mccba"])
+logger = logging.getLogger(__name__)
 PROBLEMS = "mccba_problems_v2"
 SESSIONS = "mccba_sessions_v2"
 HINT_EVENTS = "mccba_hint_events_v2"
@@ -512,7 +516,7 @@ def prepare_interview(problem_id: str, user=Depends(require_student)):
     require_state(session, {"transcript_ready"})
     model = core_session(session)
     try:
-        student_schema, questions = prepare_interview_assets(model)
+        student_schema, questions = run_interview_step(model, "prepare_interview", prepare_interview_assets, model)
     except Exception as error:
         raise HTTPException(503, f"회고 질문 생성에 실패했습니다: {type(error).__name__}") from error
     model.student_schema = student_schema
@@ -548,17 +552,27 @@ def submit_interview_answer(problem_id: str, body: AnswerIn, user=Depends(requir
     model.interview_turns.append(InterviewTurn(question_id=question.id, role="student", text=body.text.strip(), kind="answer"))
     answers = [turn.text for turn in model.interview_turns if turn.question_id == question.id and turn.role == "student"]
     settings = get_settings()
-    if settings.llm_provider == "mock":
-        sufficient = is_answer_sufficient(" ".join(answers))
-        followup = make_followup(question)
-    else:
-        decision = assess_answer_with_model(question, answers)
-        sufficient = decision.sufficient
-        followup = decision.followup or make_followup(question)
-    if not sufficient and question.followup_count < settings.max_followups_per_question:
-        question.followup_count += 1
-        model.interview_turns.append(InterviewTurn(question_id=question.id, role="assistant", text=followup, kind="followup"))
-        return public_session(save_core(ref, session, model))
+    # The interview has at most two probes; the first retains the existing behavior.
+    limit = min(2, max(0, settings.max_followups_per_question))
+    if question.followup_count < limit:
+        if settings.llm_provider == "mock":
+            sufficient = is_answer_sufficient(" ".join(answers))
+            followup = make_followup(question)
+        else:
+            decision = run_interview_step(model, "answer_sufficiency", assess_answer_with_model, question, answers)
+            sufficient = decision.sufficient
+            followup = decision.followup or make_followup(question)
+        if not sufficient:
+            if question.followup_count == 1:
+                final = run_interview_step(model, "final_followup", make_final_followup, model, question, answers)
+                followup = final.question
+                model.metadata["interview_generation_history"][-1].update({
+                    "question_id": question.id, "grounded": final.grounded,
+                    "evidence_segment_id": final.evidence_segment_id, "evidence_quote": final.evidence_quote,
+                    "source": "solve_transcript" if final.grounded else "interview_answer"})
+            question.followup_count += 1
+            model.interview_turns.append(InterviewTurn(question_id=question.id, role="assistant", text=followup, kind="followup"))
+            return public_session(save_core(ref, session, model))
     question.status = "answered"
     pending = [item for item in model.questions if item.status == "pending"]
     if not pending:
@@ -567,7 +581,7 @@ def submit_interview_answer(problem_id: str, body: AnswerIn, user=Depends(requir
     if settings.llm_provider == "mock":
         next_question, reason = recommend_next_question(model, pending)
     else:
-        next_question, reason = recommend_next_question_with_model(model, pending)
+        next_question, reason = run_interview_step(model, "next_question_selection", recommend_next_question_with_model, model, pending)
     next_index = model.current_question_index + 1
     selected_index = model.questions.index(next_question)
     if selected_index != next_index:
@@ -585,6 +599,23 @@ def submit_interview_answer(problem_id: str, body: AnswerIn, user=Depends(requir
     return public_session(save_core(ref, session, model))
 
 
+def run_interview_step(session, step, function, *args):
+    """Keep an inspectable record of real model steps without adding artificial waits."""
+    settings = get_settings()
+    started = perf_counter()
+    try:
+        result = function(*args)
+    except Exception as error:
+        logger.warning("MCCBA %s failed (%s)", step, type(error).__name__)
+        raise HTTPException(503, "회고 질문을 준비하지 못했습니다. 모델 설정을 확인한 뒤 다시 시도해 주세요.") from error
+    history = session.metadata.setdefault("interview_generation_history", [])
+    history.append({"step": step, "provider": settings.llm_provider,
+                    "model": settings.openai_chat_model if settings.llm_provider == "openai" else settings.gemini_model if settings.llm_provider == "google" else None,
+                    "llm_called": settings.llm_provider != "mock", "duration_ms": round((perf_counter() - started) * 1000),
+                    "created_at": now()})
+    return result
+
+
 @router.post("/problems/{problem_id}/interview/rate")
 def rate_interview(problem_id: str, user=Depends(require_student)):
     session, ref = own_session(problem_id, user)
@@ -593,7 +624,7 @@ def rate_interview(problem_id: str, user=Depends(require_student)):
         return public_session(session)
     model = core_session(session)
     try:
-        model.item_ratings, model.factor_ratings = rate_completed_interview(model)
+        model.item_ratings, model.factor_ratings = run_interview_step(model, "rate_interview", rate_completed_interview, model)
     except Exception as error:
         raise HTTPException(503, f"평정에 실패했습니다: {type(error).__name__}") from error
     model.state = SessionState.RESULTS_READY
@@ -614,5 +645,6 @@ def group_results(group_id: str, user=Depends(require_editor)):
     for session in sessions:
         session["audio_available"] = bool(session.get("audio_path"))
         session.pop("audio_path", None)
-        session.pop("metadata", None)
+        metadata = session.pop("metadata", {})
+        session["interview_generation_history"] = metadata.get("interview_generation_history", [])
     return {"students": students, "sessions": sessions, "hint_events": hints}
