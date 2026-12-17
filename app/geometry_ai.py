@@ -108,6 +108,9 @@ def render_chunk(chunk):
     left, top = max(0, left - pad), max(0, top - pad)
     right, bottom = min(1, right + pad), min(1, bottom + pad)
     span_x, span_y = max(right - left, 0.03), max(bottom - top, 0.03)
+    layout = next((stroke.get("worksheet_layout") for stroke in chunk["strokes"] if stroke.get("worksheet_layout")), None)
+    axis_x, axis_y = (layout["width"], layout["height"]) if layout else (1, 1)
+    span_x, span_y = span_x * axis_x, span_y * axis_y
     scale = IMAGE_SIZE / max(span_x, span_y)
     width, height = max(96, round(span_x * scale)), max(96, round(span_y * scale))
     pixels = bytearray([255]) * (width * height)
@@ -119,7 +122,7 @@ def render_chunk(chunk):
                     pixels[yy * width + xx] = 16
 
     for stroke in chunk["strokes"]:
-        coords = [(round((p["x"] - left) * scale), round((p["y"] - top) * scale)) for p in stroke["points"]]
+        coords = [(round((p["x"] - left) * axis_x * scale), round((p["y"] - top) * axis_y * scale)) for p in stroke["points"]]
         for x, y in coords[:1]:
             dot(x, y)
         for (ax, ay), (bx, by) in zip(coords, coords[1:]):

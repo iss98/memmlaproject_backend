@@ -8,7 +8,7 @@ from openpyxl import Workbook
 from pydantic import ValidationError
 
 from app import geometry, main
-from app.geometry_ai import chunk_strokes
+from app.geometry_ai import chunk_strokes, render_chunk
 from test_peer_chat import MemoryFirestore, Transaction, transactional
 
 
@@ -20,6 +20,47 @@ def step_scaffolds():
 class GeometryTests(unittest.TestCase):
     student = {"id": "student-a", "role": "student", "group_id": "group-a"}
     teacher = {"id": "teacher", "role": "teacher", "group_ids": ["group-a"]}
+
+    def test_new_worksheet_layout_is_preserved_for_student_teacher_and_later_events(self):
+        layout = {"version": 2, "width": 1000, "height": 1400}
+        event = geometry.EventIn(id="11111111-1111-4111-8111-111111111111", type="stroke",
+            points=[geometry.PointIn(x=.25, y=.5, t=1)], started_at="2026-12-17T01:00:00Z", ended_at="2026-12-17T01:00:01Z", worksheet_layout=layout)
+        geometry.add_event("s1", "p1", event, self.student)
+        visible = geometry.student_set("s1", self.student)["problems"][0]
+        self.assertEqual(visible["worksheet_layout"], layout)
+        self.assertFalse(visible["legacy_worksheet"])
+        detail = geometry.attempt_detail("group-a", "s1_student-a_p1", self.teacher)
+        self.assertEqual(detail["worksheet_layout"], layout)
+        self.assertEqual(detail["events"][0]["worksheet_layout"], layout)
+        # A retry is idempotent, and a later client cannot silently change coordinates.
+        geometry.add_event("s1", "p1", event, self.student)
+        changed = event.model_copy(deep=True)
+        changed.id = "22222222-2222-4222-8222-222222222222"
+        changed.worksheet_layout.height = 1800
+        with self.assertRaises(HTTPException) as caught:
+            geometry.add_event("s1", "p1", changed, self.student)
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(len(detail["events"]), 1)
+
+    def test_legacy_layout_remains_legacy_and_cannot_be_mixed_with_new_layout(self):
+        event = geometry.EventIn(id="11111111-1111-4111-8111-111111111111", type="stroke",
+            points=[geometry.PointIn(x=.25, y=.5, t=1)], started_at="2026-12-17T01:00:00Z", ended_at="2026-12-17T01:00:01Z")
+        geometry.add_event("s1", "p1", event, self.student)
+        self.store.documents[("geometry_attempts", "s1_student-a_p1")].pop("ink_revision")
+        self.assertTrue(geometry.student_set("s1", self.student)["problems"][0]["legacy_worksheet"])
+        changed = event.model_copy(update={"id": "22222222-2222-4222-8222-222222222222", "worksheet_layout": geometry.WorksheetLayout(width=1000, height=1400)})
+        with self.assertRaises(HTTPException):
+            geometry.add_event("s1", "p1", changed, self.student)
+
+    def test_ocr_image_preserves_new_worksheet_aspect_ratio(self):
+        import struct
+        event = {"id": "stroke", "type": "stroke", "points": [{"x": .2, "y": .2}, {"x": .4, "y": .4}],
+                 "started_at": "2026-12-17T01:00:00Z", "ended_at": "2026-12-17T01:00:01Z"}
+        legacy = render_chunk(chunk_strokes([event])[0])
+        event["worksheet_layout"] = {"version": 2, "width": 1000, "height": 1400}
+        fixed = render_chunk(chunk_strokes([event])[0])
+        self.assertEqual(struct.unpack(">II", legacy[16:24]), (768, 768))
+        self.assertEqual(struct.unpack(">II", fixed[16:24]), (549, 768))
 
     def setUp(self):
         tx_patch = patch.object(geometry.cloud_firestore, "transactional", transactional)

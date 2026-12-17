@@ -101,6 +101,12 @@ class PointIn(BaseModel):
     t: int = Field(ge=0)
 
 
+class WorksheetLayout(BaseModel):
+    version: Literal[2] = 2
+    width: int = Field(ge=320, le=4096)
+    height: int = Field(ge=400, le=8192)
+
+
 class EventIn(BaseModel):
     id: str = Field(pattern=r"^[a-f0-9-]{36}$")
     type: Literal["stroke", "erase"]
@@ -112,6 +118,7 @@ class EventIn(BaseModel):
     stroke_width: float = Field(default=2.5, ge=1, le=48)
     started_at: str = Field(max_length=40)
     ended_at: str = Field(max_length=40)
+    worksheet_layout: WorksheetLayout | None = None
 
 
 class AnswerIn(BaseModel):
@@ -527,7 +534,11 @@ def student_set(set_id: str, user=Depends(principal)):
         item, _ = attempt_problem(ref, problem_id)
         attempt = ref.get().to_dict() or {}
         helps = [record(s) for s in ref.collection("helps").stream()]
+        legacy_worksheet = bool(attempt and not attempt.get("worksheet_layout") and
+                                (attempt.get("ink_revision") or next(ref.collection("events").limit(1).stream(), None)))
         problems.append({"id": problem_id, "stem": item["stem"], "image_url": item.get("image_url", ""),
+                         "worksheet_layout": attempt.get("worksheet_layout"),
+                         "legacy_worksheet": legacy_worksheet,
                          "answer": attempt.get("answer", ""), "answer_saved_at": attempt.get("answer_saved_at"),
                          "submitted_at": attempt.get("submitted_at"),
                          "helpfulness_rating": attempt.get("helpfulness_rating"),
@@ -561,7 +572,8 @@ def add_event(set_id: str, problem_id: str, body: EventIn, user=Depends(principa
             raise HTTPException(400, "지울 획을 찾을 수 없습니다.")
     elif body.stroke_id:
         raise HTTPException(400, "획 이벤트에 지울 대상이 지정되었습니다.")
-    item = {**body.model_dump(exclude={"id"}), "received_at": now()}
+    exclusions = {"id"} | ({"worksheet_layout"} if body.worksheet_layout is None else set())
+    item = {**body.model_dump(exclude=exclusions), "received_at": now()}
     @cloud_firestore.transactional
     def write_event(transaction):
         current = ref.get(transaction=transaction).to_dict() or {}
@@ -569,10 +581,18 @@ def add_event(set_id: str, problem_id: str, body: EventIn, user=Depends(principa
             raise HTTPException(409, "제출했거나 도움을 분석 중인 문제는 수정할 수 없습니다.")
         if events.document(body.id).get(transaction=transaction).exists:
             return
+        saved_layout = current.get("worksheet_layout")
+        incoming_layout = body.worksheet_layout.model_dump() if body.worksheet_layout else None
+        has_ink = current.get("ink_revision", 0)
+        if incoming_layout and not saved_layout and current and not has_ink:
+            has_ink = bool(next(events.limit(1).stream(transaction=transaction), None))
+        if saved_layout != incoming_layout and (saved_layout or has_ink):
+            raise HTTPException(409, "풀이 화면 크기가 기존 기록과 다릅니다. 문제를 다시 열어 주세요.")
         transaction.set(events.document(body.id), item)
         transaction.set(ref, {"set_id": set_id, "problem_id": problem_id, "student_id": user["id"],
                              "group_id": user.get("group_id"), "last_activity_at": item["received_at"],
                              "ink_revision": current.get("ink_revision", 0) + 1,
+                             **({"worksheet_layout": incoming_layout} if incoming_layout else {}),
                              **({"problem_snapshot": problem} if first_activity else {})}, merge=True)
     write_event(db().transaction())
     return {"id": body.id, **item}
@@ -893,6 +913,8 @@ def attempt_detail(group_id: str, attempt_id: str, user=Depends(require_editor))
     events = sorted([record(s) for s in snap.reference.collection("events").stream()],
                     key=lambda item: (item.get("received_at", ""), item["id"]))
     return {"attempt": attempt,
+            "worksheet_layout": attempt.get("worksheet_layout"),
+            "legacy_worksheet": bool(events and not attempt.get("worksheet_layout")),
             "problem": {key: value for key, value in original.items()
                         if key in {"stem", "image_url"}},
             "events": events,

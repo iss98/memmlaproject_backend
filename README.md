@@ -16,6 +16,8 @@ Python/FastAPI 백엔드입니다. Firebase Authentication 토큰을 검증하�
 
 교사용 풀이 상세 API는 최종 손글씨의 청크 박스, 각 청크의 획 ID·시간·분리 당시 쉬는 시간과 박스 거리, 적용된 기준값을 반환합니다. 대시보드는 평가와 학생을 기준으로 문제별 진행을 표시합니다.
 
+새 손글씨 풀이의 `worksheet_layout`으로 학생·교사 화면과 OCR 이미지의 원래 비율을 보존합니다. 저장·이전 기록 호환 규칙은 [레이아웃 문서](docs/HANDWRITING_LAYOUT.md)를 따릅니다.
+
 정의적 영역 설문은 `affective_factors`, `affective_surveys`, `affective_responses` 컬렉션을 사용합니다. 교사·관리자가 factor와 설문을 만들고 그룹을 배정합니다. 해당 그룹에 새로 들어온 학생도 자동으로 설문에 참여할 수 있습니다. 학생에게는 페이지별 문항 순서를 섞어서 보여 주며 마지막 페이지 저장 시 제출합니다. 구성과 현재 규칙은 주 작업 공간의 `AFFECTIVE_SURVEY.md`를 참조하세요.
 
 MCCBA는 `/mccba` API와 `mccba_problems_v2`, `mccba_sessions_v2`, `mccba_hint_events_v2` 컬렉션을 사용합니다. 교사·관리자가 예시 JSON을 내려받고 같은 스키마의 문제를 여러 건 등록합니다. MCCBA가 배정된 그룹의 학생은 문제마다 15분 음성 풀이, 힌트 1~4, 전사, 회고 질문과 평정을 진행합니다. 문제 원본의 힌트·정답·참조 경로는 학생 목록 API에서 반환하지 않습니다. 음성은 `MCCBA_AUDIO_BUCKET` 또는 `IMAGE_BUCKET`에 `mccba-v2/` 경로로 저장합니다. `OPENAI_API_KEY`가 없으면 학생이 종료 후 전사문을 직접 입력할 수 있습니다. `MCCBA_LLM_PROVIDER=mock`은 데모 질문·평정이며 운영 모델을 사용하려면 `openai`/`google`과 모델 설정이 필요합니다. 자세한 범위는 `../MCCBA_MIGRATION.md`를 참조하세요.
