@@ -53,6 +53,10 @@ class GroupAssignmentIn(BaseModel):
     enabled: bool
 
 
+class ProblemAssignmentIn(BaseModel):
+    problem_ids: list[str] = Field(max_length=500)
+
+
 def db():
     from .main import db as main_db
     return main_db()
@@ -80,14 +84,29 @@ def require_admin(user=Depends(principal)):
     return user
 
 
-def require_student(user=Depends(principal)):
+def student_group(user):
     if user["role"] != "student":
         raise HTTPException(403, "학생만 참여할 수 있습니다.")
     group_id = user.get("group_id")
     group = db().collection("groups").document(group_id or "_").get()
     if not group.exists or "mccba" not in (group.to_dict() or {}).get("experiment_ids", []):
         raise HTTPException(403, "MCCBA에 배정되지 않았습니다.")
+    return group.to_dict() or {}
+
+
+def require_student(user=Depends(principal)):
+    student_group(user)
     return user
+
+
+def require_problem_assignment(problem_id: str, user: dict):
+    group = student_group(user)
+    if problem_id not in group.get("mccba_problem_ids", []):
+        raise HTTPException(403, "현재 그룹에 배정되지 않은 문제입니다.")
+    problem = db().collection(PROBLEMS).document(problem_id).get()
+    if not problem.exists:
+        raise HTTPException(404, "등록된 문제가 없습니다.")
+    return problem
 
 
 def validate_problem_schema(value):
@@ -185,7 +204,6 @@ async def upload_problem_image(problem_id: str, file: UploadFile = File(...), _u
 @router.get("/problems/{problem_id}/image")
 def problem_image(problem_id: str, user=Depends(principal)):
     if user["role"] == "student":
-        require_student(user)
         own_session(problem_id, user)
     elif user["role"] not in {"teacher", "admin"}:
         raise HTTPException(403, "이미지를 볼 권한이 없습니다.")
@@ -201,10 +219,32 @@ def problem_image(problem_id: str, user=Depends(principal)):
 
 
 @router.get("/groups")
-def assignment_groups(_user=Depends(require_admin)):
+def assignment_groups(user=Depends(require_editor)):
     return [{"id": snap.id, "name": snap.get("name"),
-             "enabled": "mccba" in (snap.to_dict() or {}).get("experiment_ids", [])}
-            for snap in db().collection("groups").stream()]
+             "enabled": "mccba" in (snap.to_dict() or {}).get("experiment_ids", []),
+             "problem_ids": (snap.to_dict() or {}).get("mccba_problem_ids", [])}
+            for snap in db().collection("groups").stream()
+            if user["role"] == "admin" or snap.id in user.get("group_ids", [])]
+
+
+@router.put("/groups/{group_id}/problems")
+def update_problem_assignment(group_id: str, body: ProblemAssignmentIn, user=Depends(require_editor)):
+    if user["role"] not in {"admin", "teacher"} or (
+            user["role"] == "teacher" and group_id not in user.get("group_ids", [])):
+        raise HTTPException(403, "담당하지 않는 그룹입니다.")
+    ref = db().collection("groups").document(group_id)
+    if not ref.get().exists:
+        raise HTTPException(404, "그룹이 없습니다.")
+    if len(set(body.problem_ids)) != len(body.problem_ids):
+        raise HTTPException(400, "문제를 중복 없이 선택하세요.")
+    for problem_id in body.problem_ids:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", problem_id):
+            raise HTTPException(400, "올바른 문제 ID를 선택하세요.")
+        if not db().collection(PROBLEMS).document(problem_id).get().exists:
+            raise HTTPException(400, "선택한 문제가 없습니다.")
+    ref.update({"mccba_problem_ids": body.problem_ids,
+                "mccba_assignment_updated_at": now(), "mccba_assignment_updated_by": user["id"]})
+    return {"id": group_id, "problem_ids": body.problem_ids}
 
 
 @router.put("/groups/{group_id}/assignment")
@@ -247,9 +287,10 @@ async def import_problem(file: UploadFile = File(...), user=Depends(require_edit
 
 @router.get("/my")
 def my_problems(user=Depends(require_student)):
+    assigned = set(student_group(user).get("mccba_problem_ids", []))
     sessions = {snap.get("problem_id"): snap.to_dict() or {} for snap in db().collection(SESSIONS).where("student_id", "==", user["id"]).stream()}
     return [{"id": snap.id, "title": snap.get("title"), "status": sessions.get(snap.id, {}).get("state", "not_started")}
-            for snap in db().collection(PROBLEMS).stream()]
+            for snap in db().collection(PROBLEMS).stream() if snap.id in assigned]
 
 
 def session_ref(problem_id: str, student_id: str):
@@ -258,6 +299,7 @@ def session_ref(problem_id: str, student_id: str):
 
 
 def own_session(problem_id: str, user: dict) -> tuple[dict, object]:
+    require_problem_assignment(problem_id, user)
     ref = session_ref(problem_id, user["id"])
     snap = ref.get()
     if not snap.exists:
@@ -318,8 +360,7 @@ def get_student_session(problem_id: str, user=Depends(require_student)):
 
 @router.post("/problems/{problem_id}/audio-check")
 async def audio_check(problem_id: str, file: UploadFile = File(...), user=Depends(require_student)):
-    if not db().collection(PROBLEMS).document(problem_id).get().exists:
-        raise HTTPException(404, "등록된 문제가 없습니다.")
+    require_problem_assignment(problem_id, user)
     suffix = Path(file.filename or "voice-check.webm").suffix.lower()
     if suffix not in {".webm", ".wav", ".mp3", ".m4a", ".ogg", ".mp4"}:
         raise HTTPException(400, "지원하지 않는 음성 형식입니다.")
@@ -353,9 +394,7 @@ async def audio_check(problem_id: str, file: UploadFile = File(...), user=Depend
 
 @router.post("/problems/{problem_id}/recording/start")
 def start_recording(problem_id: str, user=Depends(require_student)):
-    problem = db().collection(PROBLEMS).document(problem_id).get()
-    if not problem.exists:
-        raise HTTPException(404, "등록된 문제가 없습니다.")
+    problem = require_problem_assignment(problem_id, user)
     ref = session_ref(problem_id, user["id"])
     snapshot = ref.get()
     if not snapshot.exists:
@@ -400,6 +439,7 @@ def recorded_audio(session_id: str, user=Depends(principal)):
     if user["role"] == "student":
         if session.get("student_id") != user["id"]:
             raise HTTPException(403, "다른 학생의 녹음은 들을 수 없습니다.")
+        require_problem_assignment(session["problem_id"], user)
     elif user["role"] == "teacher":
         from .main import can_read_group
         can_read_group(user, session.get("group_id"))

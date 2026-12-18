@@ -8,9 +8,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from google.api_core.exceptions import Conflict
 
-from app import mccba
+from app import main, mccba
 from test_peer_chat import Document, MemoryFirestore
 
 
@@ -54,11 +55,16 @@ class MccbaTests(unittest.TestCase):
                 mccba.audio_check(problem_id, file, self.student).send(None)
         return result.exception.value
 
+    def assign_problems(self, *problem_ids):
+        return mccba.update_problem_assignment("group-a", mccba.ProblemAssignmentIn(problem_ids=list(problem_ids)), self.teacher)
+
     def test_multiple_problems_use_separate_catalog_and_sessions(self):
         first = json.loads(mccba.EXAMPLE.read_text(encoding="utf-8"))
         second = deepcopy(first)
         second.update(problem_id="second_problem", title="두 번째 문제", stem="두 번째 지문")
         self.upload(first); self.upload(second)
+        self.assertEqual(mccba.my_problems(self.student), [])
+        self.assign_problems(first["problem_id"], "second_problem")
         self.assertEqual({item["id"] for item in mccba.my_problems(self.student)}, {first["problem_id"], "second_problem"})
         with self.assertRaises(HTTPException) as duplicate:
             self.upload(first)
@@ -113,6 +119,7 @@ class MccbaTests(unittest.TestCase):
         schema = json.loads(mccba.EXAMPLE.read_text(encoding="utf-8"))
         self.upload(schema)
         problem_id = schema["problem_id"]
+        self.assign_problems(problem_id)
         with self.assertRaises(HTTPException) as early:
             mccba.problem_image(problem_id, self.student)
         self.assertEqual(early.exception.status_code, 404)
@@ -153,6 +160,7 @@ class MccbaTests(unittest.TestCase):
         schema = json.loads(mccba.EXAMPLE.read_text(encoding="utf-8"))
         self.upload(schema)
         problem_id = schema["problem_id"]
+        self.assign_problems(problem_id)
         self.check_voice(problem_id)
         mccba.start_recording(problem_id, self.student)
         hint = mccba.reveal_hint(problem_id, 1, self.student)
@@ -176,6 +184,96 @@ class MccbaTests(unittest.TestCase):
         self.assertEqual(len(result["sessions"]), 1)
         self.assertNotIn("audio_path", result["sessions"][0])
         self.assertFalse(result["sessions"][0]["audio_available"])
+
+    def test_groups_see_only_their_assigned_problems_and_assignments_are_independent(self):
+        first = json.loads(mccba.EXAMPLE.read_text(encoding="utf-8"))
+        second = {**deepcopy(first), "problem_id": "second_problem", "title": "두 번째 문제"}
+        self.upload(first); self.upload(second)
+        self.store.documents[("groups", "group-b")]["experiment_ids"] = ["mccba", "modeling"]
+        self.assertEqual(mccba.my_problems(self.student), [])
+        self.assign_problems(first["problem_id"])
+        mccba.update_problem_assignment("group-b", mccba.ProblemAssignmentIn(problem_ids=["second_problem"]), self.admin)
+        self.assertEqual([item["id"] for item in mccba.my_problems(self.student)], [first["problem_id"]])
+        self.assertEqual([item["id"] for item in mccba.my_problems(self.other)], ["second_problem"])
+        self.assign_problems()
+        self.assertEqual(mccba.my_problems(self.student), [])
+        self.assertEqual([item["id"] for item in mccba.my_problems(self.other)], ["second_problem"])
+        self.assertEqual(self.store.documents[("groups", "group-b")]["experiment_ids"], ["mccba", "modeling"])
+        self.assertEqual([item["id"] for item in mccba.assignment_groups(self.teacher)], ["group-a"])
+        self.assertEqual(len(mccba.assignment_groups(self.admin)), 2)
+
+    def test_assignment_validation_rejects_missing_duplicate_and_invalid_problems_without_writes(self):
+        schema = json.loads(mccba.EXAMPLE.read_text(encoding="utf-8"))
+        self.upload(schema)
+        self.assign_problems(schema["problem_id"])
+        original = deepcopy(self.store.documents)
+        for ids in (["missing"], [schema["problem_id"], schema["problem_id"]], [""], ["bad/id"]):
+            with self.subTest(ids=ids), self.assertRaises(HTTPException) as invalid:
+                mccba.update_problem_assignment("group-a", mccba.ProblemAssignmentIn(problem_ids=ids), self.teacher)
+            self.assertEqual(invalid.exception.status_code, 400)
+            self.assertEqual(self.store.documents, original)
+        with self.assertRaises(HTTPException) as missing_group:
+            mccba.update_problem_assignment("missing", mccba.ProblemAssignmentIn(problem_ids=[]), self.admin)
+        self.assertEqual(missing_group.exception.status_code, 404)
+
+    def test_assignment_api_enforces_teacher_scope_and_admin_only_participation(self):
+        main.app.dependency_overrides[mccba.principal] = lambda: self.teacher
+        self.addCleanup(main.app.dependency_overrides.pop, mccba.principal, None)
+        client = TestClient(main.app)
+        self.assertEqual([item["id"] for item in client.get("/mccba/groups").json()], ["group-a"])
+        self.assertEqual(client.put("/mccba/groups/group-b/problems", json={"problem_ids": []}).status_code, 403)
+        self.assertEqual(client.put("/mccba/groups/group-a/assignment", json={"enabled": False}).status_code, 403)
+        self.assertEqual(client.put("/mccba/groups/group-a/problems", json={"problem_ids": []}).status_code, 200)
+        main.app.dependency_overrides[mccba.principal] = lambda: self.student
+        self.assertEqual(client.get("/mccba/groups").status_code, 403)
+        self.assertEqual(client.put("/mccba/groups/group-a/problems", json={"problem_ids": []}).status_code, 403)
+
+    def test_revocation_blocks_all_student_problem_routes_and_reassignment_keeps_history(self):
+        schema = json.loads(mccba.EXAMPLE.read_text(encoding="utf-8"))
+        self.upload(schema)
+        problem_id = schema["problem_id"]
+        base = f"/mccba/problems/{problem_id}"
+        main.app.dependency_overrides[mccba.principal] = lambda: self.student
+        self.addCleanup(main.app.dependency_overrides.pop, mccba.principal, None)
+        client = TestClient(main.app)
+        self.assertEqual(client.post(base + "/audio-check", files={"file": ("test.webm", b"voice", "audio/webm")}).status_code, 403)
+        self.assertEqual(client.post(base + "/recording/start").status_code, 403)
+        self.assertEqual(list(self.store.collection(mccba.SESSIONS).stream()), [])
+        self.assign_problems(problem_id)
+        self.check_voice(problem_id)
+        session = mccba.start_recording(problem_id, self.student)
+        mccba.reveal_hint(problem_id, 1, self.student)
+        session_key = (mccba.SESSIONS, session["id"])
+        self.store.documents[session_key]["audio_path"] = "gs://test-bucket/original.webm"
+        saved = deepcopy(self.store.documents[session_key])
+        saved_hints = [snap.to_dict() for snap in self.store.collection(mccba.HINT_EVENTS).stream()]
+        self.assign_problems()
+        requests = [
+            ("GET", base + "/session", {}), ("GET", base + "/image", {}),
+            ("POST", base + "/audio-check", {"files": {"file": ("test.webm", b"voice", "audio/webm")}}),
+            ("POST", base + "/recording/start", {}), ("POST", base + "/hints/1", {}),
+            ("POST", base + "/transcript", {"json": [{"id": "seg", "text": "풀이"}]}),
+            ("POST", base + "/audio", {"files": {"file": ("test.webm", b"voice", "audio/webm")}}),
+            ("POST", base + "/transcription/recover", {}), ("POST", base + "/recording/complete", {}),
+            ("POST", base + "/transcription-token", {}), ("POST", base + "/interview/prepare", {}),
+            ("POST", base + "/interview/start", {}),
+            ("POST", base + "/interview/answers", {"json": {"question_id": "q", "text": "답변"}}),
+            ("POST", base + "/interview/rate", {}), ("GET", f"/mccba/sessions/{session['id']}/audio", {}),
+        ]
+        with patch.object(mccba, "transcribe_audio") as transcribe:
+            for method, url, kwargs in requests:
+                with self.subTest(url=url):
+                    self.assertEqual(client.request(method, url, **kwargs).status_code, 403)
+            transcribe.assert_not_called()
+        self.assertEqual(client.get("/mccba/my").json(), [])
+        self.assertEqual(self.store.documents[session_key], saved)
+        self.assertEqual([snap.to_dict() for snap in self.store.collection(mccba.HINT_EVENTS).stream()], saved_hints)
+        self.assertEqual(len(mccba.group_results("group-a", self.teacher)["sessions"]), 1)
+        self.assign_problems(problem_id)
+        resumed = client.get(base + "/session").json()
+        self.assertEqual(resumed["id"], session["id"])
+        self.assertEqual(resumed["deadline_at"], session["deadline_at"])
+        self.assertEqual(client.get("/mccba/my").json()[0]["status"], "recording")
 
 
 if __name__ == "__main__":

@@ -83,6 +83,7 @@ class InterviewRoutingTests(unittest.TestCase):
         schema = json.loads(mccba.EXAMPLE.read_text(encoding="utf-8"))
         self.problem_id = schema["problem_id"]
         self.fixture.upload(schema)
+        self.fixture.assign_problems(self.problem_id)
         self.fixture.check_voice(self.problem_id)
         mccba.start_recording(self.problem_id, self.user)
         mccba.add_transcript(self.problem_id, [mccba.SegmentIn(id="seg1", text="먼저 조합을 세고 순서가 달라지면 곱해야겠다.")], self.user)
