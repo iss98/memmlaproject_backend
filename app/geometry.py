@@ -8,12 +8,13 @@ import logging
 import os
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
 from openpyxl import load_workbook
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from google.cloud import storage, firestore as cloud_firestore
 
 from .geometry_ai import BOX_GAP, IDLE_MS, ChunkTranscript, assess_chunks, chunk_strokes, feedback_message, public_chunk, transcribe_chunks
@@ -102,15 +103,25 @@ class PointIn(BaseModel):
 
 
 class WorksheetLayout(BaseModel):
-    version: Literal[2] = 2
+    version: Literal[2, 3] = 2
     width: int = Field(ge=320, le=4096)
     height: int = Field(ge=400, le=8192)
+    solution_top: int | None = None
+
+    @model_validator(mode="after")
+    def validate_regions(self):
+        if self.version == 3:
+            if self.solution_top is None or not 250 <= self.solution_top <= self.height - 400:
+                raise ValueError("풀이 영역의 시작 위치가 올바르지 않습니다.")
+        elif self.solution_top is not None:
+            raise ValueError("이전 풀이 형식에는 영역 경계를 지정할 수 없습니다.")
+        return self
 
 
 class EventIn(BaseModel):
     id: str = Field(pattern=r"^[a-f0-9-]{36}$")
     type: Literal["stroke", "erase"]
-    area: Literal["worksheet"] = "worksheet"
+    area: Literal["worksheet", "problem", "solution"] = "worksheet"
     points: list[PointIn] = Field(default_factory=list, max_length=1000)
     stroke_id: str | None = None
     brush: Literal["pen", "highlighter"] = "pen"
@@ -119,6 +130,21 @@ class EventIn(BaseModel):
     started_at: str = Field(max_length=40)
     ended_at: str = Field(max_length=40)
     worksheet_layout: WorksheetLayout | None = None
+
+    @model_validator(mode="after")
+    def validate_area(self):
+        layout = self.worksheet_layout
+        if layout and layout.version == 3:
+            if self.area not in {"problem", "solution"}:
+                raise ValueError("문제 메모와 풀이 영역을 구분해야 합니다.")
+            if self.type == "stroke":
+                boundary = layout.solution_top
+                if any((point.y * layout.height >= boundary - 150 if self.area == "problem"
+                        else point.y * layout.height < boundary) for point in self.points):
+                    raise ValueError("필기 좌표가 지정한 영역을 벗어났습니다.")
+        elif self.area != "worksheet":
+            raise ValueError("영역 구분에는 새 풀이 화면 정보가 필요합니다.")
+        return self
 
 
 class AnswerIn(BaseModel):
@@ -568,12 +594,15 @@ def add_event(set_id: str, problem_id: str, body: EventIn, user=Depends(principa
     if body.type == "stroke" and not body.points:
         raise HTTPException(400, "빈 획은 저장할 수 없습니다.")
     if body.type == "erase":
-        if not body.stroke_id or not events.document(body.stroke_id).get().exists:
+        target = events.document(body.stroke_id).get() if body.stroke_id else None
+        if not target or not target.exists or (target.to_dict() or {}).get("type") != "stroke":
             raise HTTPException(400, "지울 획을 찾을 수 없습니다.")
+        if body.area != (target.to_dict() or {}).get("area", "worksheet"):
+            raise HTTPException(400, "지울 획의 영역이 일치하지 않습니다.")
     elif body.stroke_id:
         raise HTTPException(400, "획 이벤트에 지울 대상이 지정되었습니다.")
     exclusions = {"id"} | ({"worksheet_layout"} if body.worksheet_layout is None else set())
-    item = {**body.model_dump(exclude=exclusions), "received_at": now()}
+    item = {**body.model_dump(exclude=exclusions, exclude_none=True), "received_at": now()}
     @cloud_firestore.transactional
     def write_event(transaction):
         current = ref.get(transaction=transaction).to_dict() or {}
@@ -582,7 +611,7 @@ def add_event(set_id: str, problem_id: str, body: EventIn, user=Depends(principa
         if events.document(body.id).get(transaction=transaction).exists:
             return
         saved_layout = current.get("worksheet_layout")
-        incoming_layout = body.worksheet_layout.model_dump() if body.worksheet_layout else None
+        incoming_layout = body.worksheet_layout.model_dump(exclude_none=True) if body.worksheet_layout else None
         has_ink = current.get("ink_revision", 0)
         if incoming_layout and not saved_layout and current and not has_ink:
             has_ink = bool(next(events.limit(1).stream(transaction=transaction), None))
@@ -759,7 +788,7 @@ def generate_help(set_id, problem_id, kind, user, token):
                         key=lambda event: (event.get("received_at", ""), event["id"]))
         chunks = chunk_strokes(events)
         if not chunks:
-            raise HTTPException(409, "손글씨 풀이를 먼저 작성하세요.")
+            raise HTTPException(409, "풀이 공간에 펜으로 풀이를 먼저 작성하세요. 문제·그림 위 메모와 형광펜 표시는 힌트에 반영되지 않습니다.")
         event_ids = {event["id"] for event in events}
         problem_image = None
         if problem.get("image_url"):
@@ -876,6 +905,28 @@ def group_results(group_id: str, user=Depends(require_editor)):
                       key=lambda item: (student_order_key(item.get("display_name") or item["id"]), item["id"]))
     sets = [record(s) for s in store.collection("geometry_sets").stream()
             if group_id in s.to_dict().get("group_ids", [])]
+    # Fetch existing attempts once instead of issuing a get for every possible
+    # student/problem pair (most of those documents do not exist).
+    student_ids = {student["id"] for student in students}
+    set_problems = {study_set["id"]: set(study_set["problem_ids"]) for study_set in sets}
+    snapshots = [snap for snap in store.collection("geometry_attempts").where("group_id", "==", group_id).stream()
+                 if (item := snap.to_dict() or {}).get("student_id") in student_ids
+                 and item.get("problem_id") in set_problems.get(item.get("set_id"), set())]
+
+    def summarize(snap):
+        item = record(snap)
+        item.pop("problem_snapshot", None)
+        helps = [record(help_snap) for help_snap in snap.reference.collection("helps").stream()]
+        item["help_count"] = len(helps)
+        if not item.get("help_kind") and helps:
+            item["help_kind"] = helps[0].get("kind")
+        return item
+
+    # Older attempts may have multiple help records and no summary fields.
+    # Read their real help history, with bounded concurrency, without rewriting it.
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        attempts = list(executor.map(summarize, snapshots))
+    attempt_by_key = {(item["set_id"], item["student_id"], item["problem_id"]): item for item in attempts}
     attempts = []
     allocations = []
     for study_set in sets:
@@ -885,14 +936,8 @@ def group_results(group_id: str, user=Depends(require_editor)):
                     allocations.append({"set_id": study_set["id"], "student_id": student["id"],
                                         "problem_id": problem_id,
                                         "kind": scaffold_kind(study_set, problem_id, student["id"])})
-                snap = attempt_ref(study_set["id"], problem_id, student["id"]).get()
-                if snap.exists:
-                    item = record(snap)
-                    item.pop("problem_snapshot", None)
-                    helps = [record(help_snap) for help_snap in snap.reference.collection("helps").stream()]
-                    item["help_count"] = len(helps)
-                    if not item.get("help_kind") and helps:
-                        item["help_kind"] = helps[0].get("kind")
+                item = attempt_by_key.get((study_set["id"], student["id"], problem_id))
+                if item:
                     attempts.append(item)
     return {"students": students,
             "sets": [{key: value for key, value in study_set.items()

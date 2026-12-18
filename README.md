@@ -71,6 +71,8 @@ python -m uvicorn app.main:app --reload --port 8000
 
 서버 실행 후 `GET /health`가 `{"ok": true}`를 반환합니다.
 
+로그인·갱신·API 토큰 검증에는 Firebase SDK의 시간 오차 옵션을 동일하게 30초 적용합니다. 로컬 로그인에서 `token_not_yet_valid`가 발생했던 원인과 검증 결과는 [시각 오차 수정 기록](docs/AUTH_CLOCK_SKEW.md)에 있습니다.
+
 ## Google Cloud 배포
 
 저장소 루트의 `Dockerfile`로 Cloud Run에 배포합니다. `FIREBASE_WEB_API_KEY`, `FRONTEND_ORIGINS`(Netlify 사이트 주소), `IMAGE_BUCKET`을 설정합니다. Cloud Run 실행 계정에 Firestore와 Storage 접근 권한을 부여합니다. 개인 대화에는 `OPENAI_API_KEY`를 Cloud Run 비밀 환경 변수로 설정합니다.

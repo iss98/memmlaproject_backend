@@ -1,7 +1,17 @@
 import os
+import json
 import unittest
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import firebase_admin
+from firebase_admin import auth
+from google.auth import jwt
+from google.auth.credentials import AnonymousCredentials
+from google.auth.crypt import RSASigner
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
@@ -61,6 +71,61 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(result["refresh_token"], "new-refresh")
         profile.assert_called_once_with("uid-1")
         self.assertEqual(request.call_args.kwargs["data"]["grant_type"], "refresh_token")
+
+
+class SignedTokenClockTests(unittest.TestCase):
+    """Exercise actual Firebase signature and claim checks with local test keys."""
+
+    @classmethod
+    def setUpClass(cls):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        private = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                    serialization.NoEncryption())
+        public = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        cls.signer = RSASigner.from_string(private, key_id="local-test-key")
+        cls.certificates = json.dumps({"local-test-key": public.decode()}).encode()
+        cls.test_app = firebase_admin.initialize_app(AnonymousCredentials(), {"projectId": "clock-test"}, name="clock-test")
+        cls.client = auth._get_client(cls.test_app)
+
+    @classmethod
+    def tearDownClass(cls):
+        firebase_admin.delete_app(cls.test_app)
+
+    def setUp(self):
+        self.now = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
+        self.enterContext(patch("google.auth._helpers.utcnow", return_value=datetime(2026, 1, 1)))
+        self.enterContext(patch.object(self.client._token_verifier, "request",
+            return_value=SimpleNamespace(status=200, data=self.certificates)))
+        actual_verify = auth.verify_id_token
+        self.enterContext(patch.object(main.auth, "verify_id_token",
+            side_effect=lambda token, **kwargs: actual_verify(token, app=self.test_app, **kwargs)))
+        self.enterContext(patch.object(main, "db", return_value=MemoryFirestore({("users", "student"): {"role": "student"}})))
+
+    def token(self, **claims):
+        payload = {"sub": "student", "aud": "clock-test", "iss": "https://securetoken.google.com/clock-test",
+                   "iat": self.now, "exp": self.now + 3600, **claims}
+        return jwt.encode(self.signer, payload).decode()
+
+    def test_small_future_issue_time_works_at_login_and_authenticated_requests(self):
+        for offset in (1, 5, 30):
+            token = self.token(iat=self.now + offset)
+            with self.subTest(offset=offset):
+                self.assertEqual(main.verify_login_token(token)["uid"], "student")
+                self.assertEqual(main.principal(f"Bearer {token}")["id"], "student")
+
+    def test_large_skew_expired_wrong_project_and_invalid_signature_stay_rejected(self):
+        token = self.token()
+        header, payload, signature = token.split(".")
+        bad_signature = f"{header}.{payload}.{'A' if signature[0] != 'A' else 'B'}{signature[1:]}"
+        for invalid in (self.token(iat=self.now + 31), self.token(iat=self.now - 3600, exp=self.now - 31),
+                        self.token(aud="wrong-project"), self.token(iss="https://wrong-issuer.example"), bad_signature):
+            with self.subTest(), self.assertLogs(main.logger, level="WARNING"):
+                with self.assertRaises(HTTPException) as caught:
+                    main.verify_login_token(invalid)
+                self.assertEqual(caught.exception.status_code, 502)
+                with self.assertRaises(HTTPException) as caught:
+                    main.principal(f"Bearer {invalid}")
+                self.assertEqual(caught.exception.status_code, 401)
 
 
 class DemographicsTests(unittest.TestCase):

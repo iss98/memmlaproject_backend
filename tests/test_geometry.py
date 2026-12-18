@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from app import geometry, main
 from app.geometry_ai import chunk_strokes, render_chunk
-from test_peer_chat import MemoryFirestore, Transaction, transactional
+from test_peer_chat import Document, MemoryFirestore, Transaction, transactional
 
 
 def step_scaffolds():
@@ -20,6 +20,88 @@ def step_scaffolds():
 class GeometryTests(unittest.TestCase):
     student = {"id": "student-a", "role": "student", "group_id": "group-a"}
     teacher = {"id": "teacher", "role": "teacher", "group_ids": ["group-a"]}
+
+    def test_large_group_reads_existing_attempts_and_preserves_legacy_help_history(self):
+        study_set = self.store.documents[("geometry_sets", "s1")]
+        study_set["problem_ids"] = [f"p{i}" for i in range(1, 21)]
+        for number in range(175):
+            self.store.documents[("users", f"s{number}")] = {
+                "role": "student", "group_id": "group-a", "display_name": f"학생 {number}"}
+        base = {"set_id": "s1", "student_id": "s5", "problem_id": "p1", "group_id": "group-a"}
+        old_id = "s1_s5_p1"
+        self.store.documents[("geometry_attempts", old_id)] = {**base, "answer": "12", "problem_snapshot": {"solution": "교사용 풀이"}}
+        for identifier, kind in (("old-one", "hint"), ("old-two", "box")):
+            self.store.documents[("geometry_attempts", old_id, "helps", identifier)] = {"kind": kind}
+        layout = {"version": 3, "width": 1000, "height": 1600, "solution_top": 600}
+        self.store.documents[("geometry_attempts", "s1_s5_p2")] = {**base, "problem_id": "p2", "worksheet_layout": layout}
+        # Other groups, removed students, unassigned sets and removed problems do not appear.
+        for identifier, changes in (("other-group", {"group_id": "group-b"}),
+                                    ("removed-student", {"student_id": "gone"}),
+                                    ("other-set", {"set_id": "unassigned"}),
+                                    ("removed-problem", {"problem_id": "removed"})):
+            self.store.documents[("geometry_attempts", identifier)] = {**base, **changes}
+        reads = []
+        original_get = Document.get
+        def tracked_get(ref, **kwargs):
+            reads.append(ref.path)
+            return original_get(ref, **kwargs)
+        with patch.object(Document, "get", tracked_get):
+            result = geometry.group_results("group-a", self.teacher)
+        self.assertEqual(len(result["allocations"]), 176 * 20)
+        self.assertEqual([item["id"] for item in result["attempts"]], [old_id, "s1_s5_p2"])
+        self.assertEqual(result["attempts"][0]["help_count"], 2)
+        self.assertEqual(result["attempts"][0]["help_kind"], "hint")
+        self.assertEqual(result["attempts"][1]["worksheet_layout"], layout)
+        self.assertNotIn("problem_snapshot", result["attempts"][0])
+        self.assertFalse(any(path[0] == "geometry_attempts" for path in reads))
+        with self.assertRaises(HTTPException) as denied:
+            geometry.group_results("group-b", self.teacher)
+        self.assertEqual(denied.exception.status_code, 403)
+
+    def test_problem_notes_are_saved_and_replayed_but_only_solution_reaches_help(self):
+        from app.geometry_ai import Assessment, ChunkTranscript
+        layout = {"version": 3, "width": 1000, "height": 1600, "solution_top": 600}
+        def make_event(identifier, area, y):
+            return geometry.EventIn(id=identifier, type="stroke", area=area,
+                points=[geometry.PointIn(x=.25, y=y, t=1)], worksheet_layout=layout,
+                started_at="2026-12-18T01:00:00Z", ended_at="2026-12-18T01:00:01Z")
+        note = make_event("11111111-1111-4111-8111-111111111111", "problem", .1)
+        solution = make_event("22222222-2222-4222-8222-222222222222", "solution", .6)
+        geometry.add_event("s1", "p1", note, self.student)
+        self.store.documents[("geometry_sets", "s1")]["scaffold_scheme_version"] = 2
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "test"}), patch.object(geometry, "transcribe_chunks") as transcribe:
+            with self.assertRaises(HTTPException) as caught:
+                geometry.get_help("s1", "p1", "feedback", self.student)
+            self.assertEqual(caught.exception.status_code, 409)
+            transcribe.assert_not_called()
+        geometry.add_event("s1", "p1", solution, self.student)
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "test"}), \
+             patch.object(geometry, "transcribe_chunks", return_value=[ChunkTranscript(chunk_id=solution.id, text="AB=3", uncertain=False)]) as transcribe, \
+             patch.object(geometry, "assess_chunks", return_value=Assessment(status="incomplete", hint="확인하세요", error_text="", error_chunk_ids=[])) as assess:
+            result = geometry.get_help("s1", "p1", "feedback", self.student)
+        self.assertEqual([chunk["stroke_ids"] for chunk in transcribe.call_args.args[0]], [[solution.id]])
+        self.assertEqual([item.chunk_id for item in assess.call_args.args[1]], [solution.id])
+        self.assertEqual([item["chunk_id"] for item in result["transcriptions"]], [solution.id])
+        detail = geometry.attempt_detail("group-a", "s1_student-a_p1", self.teacher)
+        self.assertEqual(detail["worksheet_layout"], layout)
+        self.assertEqual({event["area"] for event in detail["events"]}, {"problem", "solution"})
+        self.assertEqual(len(geometry.student_events("s1", "p1", self.student)), 2)
+        self.assertEqual([chunk["id"] for chunk in detail["chunks"]], [solution.id])
+        erase = geometry.EventIn(id="33333333-3333-4333-8333-333333333333", type="erase", area="problem",
+            stroke_id=note.id, worksheet_layout=layout, started_at=note.ended_at, ended_at=note.ended_at)
+        geometry.add_event("s1", "p1", erase, self.student)
+        self.assertEqual(len(geometry.student_events("s1", "p1", self.student)), 3)
+        self.assertEqual([chunk["id"] for chunk in chunk_strokes(geometry.student_events("s1", "p1", self.student))], [solution.id])
+
+    def test_separated_regions_reject_missing_or_mislabelled_coordinates(self):
+        base = dict(id="11111111-1111-4111-8111-111111111111", type="stroke", area="solution",
+            points=[{"x": .25, "y": .1, "t": 1}], started_at="now", ended_at="now",
+            worksheet_layout={"version": 3, "width": 1000, "height": 1600, "solution_top": 600})
+        for change in ({}, {"area": "worksheet"}, {"area": "problem", "points": [{"x": .2, "y": .8, "t": 1}]},
+                       {"area": "problem", "points": [{"x": .2, "y": .32, "t": 1}]},
+                       {"worksheet_layout": {"version": 3, "width": 1000, "height": 1600}}):
+            with self.subTest(change=change), self.assertRaises(ValidationError):
+                geometry.EventIn(**{**base, **change})
 
     def test_new_worksheet_layout_is_preserved_for_student_teacher_and_later_events(self):
         layout = {"version": 2, "width": 1000, "height": 1400}

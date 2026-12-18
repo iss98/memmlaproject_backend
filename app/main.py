@@ -29,11 +29,14 @@ from .progress import advance_progress
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 logger = logging.getLogger(__name__)
+# Firebase permits bounded clock skew for freshly issued tokens. Use the same
+# allowance at login, refresh, and every authenticated API request.
+AUTH_CLOCK_SKEW_SECONDS = 30
 
 
 def verify_login_token(token: str):
     try:
-        return auth.verify_id_token(token)
+        return auth.verify_id_token(token, clock_skew_seconds=AUTH_CLOCK_SKEW_SECONDS)
     except Exception as exc:
         message = str(exc).lower()
         reason = next((label for text, label in (
@@ -78,7 +81,7 @@ def principal(authorization: str = Header(default="")):
         raise HTTPException(401, "로그인이 필요합니다.")
     db()
     try:
-        token = auth.verify_id_token(authorization[7:])
+        token = auth.verify_id_token(authorization[7:], clock_skew_seconds=AUTH_CLOCK_SKEW_SECONDS)
     except Exception:
         raise HTTPException(401, "로그인이 만료되었습니다.") from None
     snap = db().collection("users").document(token["uid"]).get()
